@@ -86,6 +86,8 @@ jobs:
   phase0c-linux-receipt-durability:
     name: Phase 0C receipt durability (Linux)
     runs-on: ubuntu-latest
+    env:
+      CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
@@ -94,7 +96,7 @@ jobs:
       - name: receipt durability Linux gates
         run: |
           set -e
-          count_suite_tests() { cargo test -p stream-sync-core "$1" -- --list 2>/dev/null | grep -cE ': test$' || true; }
+          count_suite_tests() { cargo test -p stream-sync-core "$1" -- --list | grep -cE ': test$' || true; }
           run_suite() { n=$(count_suite_tests "$1"); echo "filter '$1' matched $n tests"; test "$n" -gt 0; cargo test -p stream-sync-core "$1" -- --nocapture; }
           run_suite 'journal_session_bootstrap_security'
           run_suite 'receipt_symlink_no_follow_security'
@@ -104,12 +106,12 @@ jobs:
           run_suite 'collision_requires_dir_sync_before_ok'
           FEATURES=local-opus-native,local-opus-vendored,lifecycle-test-support
           TARGET=in_sync_lifecycle_receipt_after_publication_checkpoint
-          n=$(cargo test -p stream-sync-core --test "$TARGET" --features "$FEATURES" -- --list 2>/dev/null | grep -cE ': test$' || true)
+          n=$(cargo test -p stream-sync-core --test "$TARGET" --features "$FEATURES" -- --list | grep -cE ': test$' || true)
           echo "integration target $TARGET listed $n tests"
           test "$n" -eq 9
           cargo test -p stream-sync-core --test "$TARGET" --features "$FEATURES" -- --nocapture
           TARGET=in_sync_lifecycle_cancel_checkpoint
-          n=$(cargo test -p stream-sync-core --test "$TARGET" --features "$FEATURES" -- --list 2>/dev/null | grep -cE ': test$' || true)
+          n=$(cargo test -p stream-sync-core --test "$TARGET" --features "$FEATURES" -- --list | grep -cE ': test$' || true)
           echo "integration target $TARGET listed $n tests"
           test "$n" -eq 5
           cargo test -p stream-sync-core --test "$TARGET" --features "$FEATURES" -- --nocapture
