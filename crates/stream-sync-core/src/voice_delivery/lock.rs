@@ -24,18 +24,23 @@ pub struct DeliveryDomainLock {
 
 /// True when a non-blocking lock attempt failed because another holder has the file locked.
 pub(crate) fn is_lock_contention(err: &io::Error) -> bool {
-    if err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::AlreadyExists {
-        return true;
-    }
+    let standard_contention =
+        err.kind() == io::ErrorKind::WouldBlock || err.kind() == io::ErrorKind::AlreadyExists;
+
     #[cfg(windows)]
-    if let Some(code) = err.raw_os_error() {
+    {
         use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
-        let code = code as u32;
-        if code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION {
-            return true;
-        }
+        let windows_contention = err.raw_os_error().is_some_and(|code| {
+            let code = code as u32;
+            code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION
+        });
+        standard_contention || windows_contention
     }
-    false
+
+    #[cfg(not(windows))]
+    {
+        standard_contention
+    }
 }
 
 /// Acquire the stable lock for `canonical_delivery_id` under `dest_root`.
