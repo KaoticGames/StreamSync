@@ -14,6 +14,10 @@ const releaseWorkflow = fs.readFileSync(
   path.join(repoRoot, ".github", "workflows", "release.yml"),
   "utf8"
 );
+const qualityWorkflow = fs.readFileSync(
+  path.join(repoRoot, ".github", "workflows", "quality.yml"),
+  "utf8"
+);
 const ciTauriConfig = JSON.parse(
   fs.readFileSync(
     path.join(repoRoot, "crates", "stream-sync-desktop", "tauri.ci.conf.json"),
@@ -39,6 +43,25 @@ function workflowStep(workflow, name) {
 }
 
 describe("CI workflow", () => {
+  it("pins vendored Opus compatibility for every Linux Rust quality build", () => {
+    assert.match(
+      qualityWorkflow,
+      /^env:\n  CMAKE_POLICY_VERSION_MINIMUM:\s*"3\.5"$/m,
+      "quality jobs must set the CMake policy floor before Clippy or tests compile audiopus_sys"
+    );
+  });
+
+  it("does not invoke removed In-Sync integration targets on the non-In-Sync release line", () => {
+    const jobStart = ciWorkflow.indexOf("  phase0c-linux-receipt-durability:");
+    assert.ok(jobStart >= 0, "Linux receipt durability job exists");
+    const nextJob = ciWorkflow.indexOf("\n  windows-installer:", jobStart);
+    const job = ciWorkflow.slice(jobStart, nextJob);
+    assert.match(job, /run_suite 'journal_session_bootstrap_security'/);
+    assert.match(job, /run_suite 'collision_requires_dir_sync_before_ok'/);
+    assert.doesNotMatch(job, /in_sync_lifecycle_receipt_after_publication_checkpoint/);
+    assert.doesNotMatch(job, /in_sync_lifecycle_cancel_checkpoint/);
+  });
+
   it("pins vendored Opus compatibility for CI and release installer builds", () => {
     for (const [pathName, step] of [
       ["CI", workflowStep(ciWorkflow, "NSIS installer")],
