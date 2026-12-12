@@ -51,15 +51,23 @@ describe("CI workflow", () => {
     );
   });
 
-  it("does not invoke removed In-Sync integration targets on the non-In-Sync release line", () => {
+  it("runs retained In-Sync receipt targets with vendored Opus compatibility", () => {
     const jobStart = ciWorkflow.indexOf("  phase0c-linux-receipt-durability:");
     assert.ok(jobStart >= 0, "Linux receipt durability job exists");
     const nextJob = ciWorkflow.indexOf("\n  windows-installer:", jobStart);
     const job = ciWorkflow.slice(jobStart, nextJob);
+    assert.match(job, /CMAKE_POLICY_VERSION_MINIMUM:\s*"3\.5"/);
     assert.match(job, /run_suite 'journal_session_bootstrap_security'/);
     assert.match(job, /run_suite 'collision_requires_dir_sync_before_ok'/);
-    assert.doesNotMatch(job, /in_sync_lifecycle_receipt_after_publication_checkpoint/);
-    assert.doesNotMatch(job, /in_sync_lifecycle_cancel_checkpoint/);
+    assert.match(
+      job,
+      /TARGET=in_sync_lifecycle_receipt_after_publication_checkpoint[\s\S]*?test "\$n" -eq 9[\s\S]*?cargo test -p stream-sync-core --test "\$TARGET"/
+    );
+    assert.match(
+      job,
+      /TARGET=in_sync_lifecycle_cancel_checkpoint[\s\S]*?test "\$n" -eq 5[\s\S]*?cargo test -p stream-sync-core --test "\$TARGET"/
+    );
+    assert.doesNotMatch(job, /2>\/dev\/null/, "compile errors must remain visible");
   });
 
   it("pins vendored Opus compatibility for CI and release installer builds", () => {
