@@ -50,6 +50,13 @@ describe("events overlay Google font loading", () => {
     assert.match(fonts.fontFamilyStack('Evil"Font'), /^"Evil\\"Font", /);
   });
 
+  it("passes an existing CSS stack through instead of quoting it as one name", () => {
+    assert.equal(
+      fonts.fontFamilyStack("Montserrat, system-ui, sans-serif"),
+      'Montserrat, system-ui, sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif'
+    );
+  });
+
   it("events-overlay.js loads fonts only through the helper, with no direct Google link", () => {
     const src = fs.readFileSync(path.join(ROOT, "events-overlay.js"), "utf8");
     assert.ok(!/fonts\.googleapis\.com|fonts\.gstatic\.com/.test(src),
@@ -69,5 +76,22 @@ describe("events overlay Google font loading", () => {
     const resources = conf.bundle && conf.bundle.resources;
     assert.equal(resources["../../events-overlay-fonts.js"], "events-overlay-fonts.js",
       "tauri bundle must package events-overlay-fonts.js");
+  });
+
+  it("no page served under the overlay CSP links Google font origins directly", () => {
+    const dir = path.join(ROOT, "overlay-server");
+    for (const f of fs.readdirSync(dir).filter((n) => /\.(html|js)$/.test(n))) {
+      const src = fs.readFileSync(path.join(dir, f), "utf8");
+      assert.ok(!/fonts\.googleapis\.com|fonts\.gstatic\.com/.test(src),
+        `overlay-server/${f} must load Google fonts via /google-fonts.css, not directly`);
+    }
+  });
+
+  it("chat overlay (OBS and preview) and Events Studio load fonts through the proxy", () => {
+    for (const f of ["chat-overlay.html", "events-studio.html"]) {
+      const src = fs.readFileSync(path.join(ROOT, "overlay-server", f), "utf8");
+      assert.match(src, /"\/google-fonts\.css\?family=" \+ encodeURIComponent\(fam\)/,
+        `${f} must build the same-origin proxy href`);
+    }
   });
 });

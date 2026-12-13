@@ -17,6 +17,9 @@
   function fontFamilyStack(family) {
     const fam = String(family || "").trim();
     if (!fam) return FALLBACK_STACK;
+    // Already a CSS stack (legacy configs store "Montserrat, system-ui, ..."):
+    // keep it as-is rather than quoting the whole list as one family name.
+    if (fam.includes(",")) return fam + ", " + FALLBACK_STACK;
     return JSON.stringify(fam) + ", " + FALLBACK_STACK;
   }
 

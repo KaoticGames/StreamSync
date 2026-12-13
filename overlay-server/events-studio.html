@@ -3681,9 +3681,8 @@ async function ensureProfilesPersistedToServer(profileIds) {
       const link = document.createElement("link");
       link.id = id;
       link.rel = "stylesheet";
-      link.href = "https://fonts.googleapis.com/css2?family=" +
-        encodeURIComponent(fam).replace(/%20/g, "+") +
-        ":wght@400;600;700;800&display=swap";
+      // Same-origin proxy: the studio CSP blocks third-party font origins.
+      link.href = "/google-fonts.css?family=" + encodeURIComponent(fam);
       document.head.appendChild(link);
     }
 

@@ -56,7 +56,9 @@
     fontFamilyStack(family) {
       const fam = String(family || "").trim();
       const fallback = 'system-ui, -apple-system, "Segoe UI", sans-serif';
-      return fam ? JSON.stringify(fam) + ", " + fallback : fallback;
+      if (!fam) return fallback;
+      if (fam.includes(",")) return fam + ", " + fallback;
+      return JSON.stringify(fam) + ", " + fallback;
     },
   };
 
