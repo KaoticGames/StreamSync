@@ -46,6 +46,20 @@
           },
         };
 
+  // Font helpers (events-overlay-fonts.js). Inline fallback keeps the overlay
+  // alive with the same same-origin behavior if that script failed to load.
+  const overlayFonts = window.StreamSyncOverlayFonts || {
+    googleFontCssHref(family) {
+      const fam = String(family || "").trim();
+      return fam ? "/google-fonts.css?family=" + encodeURIComponent(fam) : "";
+    },
+    fontFamilyStack(family) {
+      const fam = String(family || "").trim();
+      const fallback = 'system-ui, -apple-system, "Segoe UI", sans-serif';
+      return fam ? JSON.stringify(fam) + ", " + fallback : fallback;
+    },
+  };
+
   /** Resolves true only if gen is still current when the timer fires. */
   function delayIfCurrent(ms, gen) {
     return new Promise((resolve) => {
@@ -527,13 +541,13 @@
     const id = "gf-" + fam.toLowerCase().replace(/[^a-z0-9]+/g, "-");
     if (document.getElementById(id)) return;
 
+    // Same-origin proxy only: the overlay CSP blocks third-party font origins.
+    const href = overlayFonts.googleFontCssHref(fam);
+    if (!href) return;
     const link = document.createElement("link");
     link.id = id;
     link.rel = "stylesheet";
-    link.href =
-      "https://fonts.googleapis.com/css2?family=" +
-      encodeURIComponent(fam).replace(/%20/g, "+") +
-      ":wght@100;200;300;400;500;600;700;800;900&display=swap";
+    link.href = href;
     document.head.appendChild(link);
   }
 
@@ -646,7 +660,7 @@
 
     // Force refresh (OBS/Chromium can be stubborn about reusing fallback)
     textEl.style.fontFamily = "";
-    textEl.style.fontFamily = resolvedFamily || "system-ui";
+    textEl.style.fontFamily = overlayFonts.fontFamilyStack(resolvedFamily);
 
     textEl.style.fontSize = `${t.fontSize || 54}px`;
     textEl.style.fontWeight = String(t.fontWeight || 800);
