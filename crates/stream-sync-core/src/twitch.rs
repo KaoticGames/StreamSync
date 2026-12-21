@@ -4104,6 +4104,17 @@ pub fn normalize_event_variables(vars: &Value) -> Value {
     })
 }
 
+/// Integration tests invoke the real EventSub notification handler (no behavior change).
+#[doc(hidden)]
+pub async fn eventsub_notification_integration_hook(
+    state: &AppState,
+    feed: &FeedHub,
+    sub_type: &str,
+    event: &Value,
+) {
+    handle_eventsub_notification(state, feed, sub_type, event).await;
+}
+
 async fn handle_eventsub_notification(
     state: &AppState,
     feed: &FeedHub,

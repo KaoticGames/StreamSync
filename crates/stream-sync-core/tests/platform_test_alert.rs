@@ -68,7 +68,10 @@ async fn connect_feed_ws(
     port: u16,
     profile: &str,
 ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
-    let url = format!("ws://127.0.0.1:{port}/ws/feed?profile={profile}");
+    let url = format!(
+        "ws://127.0.0.1:{port}/ws/feed?profile={}",
+        urlencoding::encode(profile)
+    );
     let mut req = url.into_client_request().unwrap();
     req.headers_mut()
         .insert(header::ORIGIN, trusted_origin(port).parse().unwrap());
@@ -111,10 +114,19 @@ async fn drain_feed_bootstrap(
     let _ = recv_json_of_type(ws, 1000, "events-dock-config").await;
 }
 
-async fn post_test_alert_http(port: u16, control_token: &str, body: Value) -> (StatusCode, Value) {
+async fn post_test_alert_http(
+    port: u16,
+    control_token: &str,
+    profile_query: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
     let client = reqwest::Client::new();
+    let url = match profile_query {
+        Some(p) => format!("http://127.0.0.1:{port}/api/events/test-alert?profile={p}"),
+        None => format!("http://127.0.0.1:{port}/api/events/test-alert"),
+    };
     let res = client
-        .post(format!("http://127.0.0.1:{port}/api/events/test-alert"))
+        .post(url)
         .header(CONTROL_TOKEN_HEADER, control_token)
         .header(header::ORIGIN, trusted_origin(port))
         .header(header::CONTENT_TYPE, "application/json")
@@ -162,6 +174,7 @@ async fn kick_follow_emits_kick_platform() {
     let (status, body) = post_test_alert_http(
         port,
         state.control_token(),
+        None,
         json!({
             "eventType": "follow",
             "data": { "name": "KickFan" }
@@ -197,6 +210,7 @@ async fn twitch_dock_event_platform() {
     let (status, body) = post_test_alert_http(
         port,
         state.control_token(),
+        None,
         json!({
             "eventType": "follow",
             "platform": "twitch",
@@ -280,6 +294,7 @@ async fn kick_kicks_and_redeem_match_production_shapes() {
     let (status, _) = post_test_alert_http(
         port,
         state.control_token(),
+        None,
         json!({
             "eventType": "kicks",
             "platform": "kick",
@@ -311,6 +326,7 @@ async fn kick_kicks_and_redeem_match_production_shapes() {
     let (status, _) = post_test_alert_http(
         port,
         state.control_token(),
+        None,
         json!({
             "eventType": "redeem",
             "platform": "kick",
@@ -341,6 +357,7 @@ async fn fail_closed() {
     let (status, body) = post_test_alert_http(
         port,
         state.control_token(),
+        None,
         json!({ "eventType": "follow" }),
     )
     .await;
@@ -354,6 +371,7 @@ async fn fail_closed() {
     let (status, body) = post_test_alert_http(
         port,
         state.control_token(),
+        None,
         json!({ "eventType": "follow", "platform": "unknown" }),
     )
     .await;
@@ -366,6 +384,7 @@ async fn fail_closed() {
     let (status, body) = post_test_alert_http(
         port,
         state.control_token(),
+        None,
         json!({ "eventType": "follow", "platform": 42 }),
     )
     .await;
@@ -379,6 +398,7 @@ async fn fail_closed() {
     let (status, body) = post_test_alert_http(
         port,
         state.control_token(),
+        None,
         json!({ "eventType": "follow" }),
     )
     .await;
@@ -395,6 +415,7 @@ async fn fail_closed() {
     let (status, body) = post_test_alert_http(
         port,
         state.control_token(),
+        None,
         json!({ "eventType": "follow", "platform": "kick" }),
     )
     .await;
@@ -408,6 +429,7 @@ async fn fail_closed() {
     let (status, body) = post_test_alert_http(
         port,
         state.control_token(),
+        None,
         json!({ "eventType": "raid", "platform": "kick" }),
     )
     .await;
@@ -422,6 +444,7 @@ async fn fail_closed() {
     let (status, body) = post_test_alert_http(
         port,
         state.control_token(),
+        None,
         json!({ "eventType": "bits", "platform": "twitch" }),
     )
     .await;
@@ -433,6 +456,104 @@ async fn fail_closed() {
     assert!(recv_json_of_type(&mut ws, 200, "dock-event")
         .await
         .is_none());
+
+    handle.abort();
+}
+
+#[derive(Clone)]
+struct StudioLogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for StudioLogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for StudioLogCapture {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn install_studio_log_capture() -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = StudioLogCapture(buf.clone());
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .without_time()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(writer)
+        .try_init();
+    buf
+}
+
+async fn recv_alert_or_none(
+    ws: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    timeout_ms: u64,
+) -> Option<Value> {
+    recv_json_of_type(ws, timeout_ms, "event-alert").await
+}
+
+#[tokio::test]
+async fn studio_live_test_alert_profile_scoped_with_source_and_fanout_mode() {
+    let log_buf = install_studio_log_capture();
+    let (port, state, handle) = spawn_test_server_mode(false).await;
+    seed_twitch_connected(&state).await;
+
+    let profile = "H&H2";
+    let profile_q = urlencoding::encode(profile);
+    let mut overlay_target = connect_feed_ws(port, profile).await;
+    let mut overlay_other = connect_feed_ws(port, "other-profile").await;
+    let mut dock = connect_feed_ws(port, "any").await;
+    drain_feed_bootstrap(&mut overlay_target).await;
+    drain_feed_bootstrap(&mut overlay_other).await;
+    drain_feed_bootstrap(&mut dock).await;
+
+    let (status, body) = post_test_alert_http(
+        port,
+        state.control_token(),
+        Some(&profile_q),
+        json!({
+            "eventType": "sub",
+            "platform": "twitch",
+            "data": { "name": "StudioSub", "amount": "1000" }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+
+    let alert = recv_json_of_type(&mut overlay_target, 1000, "event-alert")
+        .await
+        .expect("target overlay receives alert");
+    assert_eq!(
+        alert.get("source").and_then(|v| v.as_str()),
+        Some("studio-test-alert")
+    );
+    assert_eq!(alert.get("eventType").and_then(|v| v.as_str()), Some("sub"));
+
+    assert!(
+        recv_alert_or_none(&mut overlay_other, 400).await.is_none(),
+        "other profile overlay must not receive profile-scoped studio alert"
+    );
+
+    let dock_ev = recv_json_of_type(&mut dock, 1000, "dock-event")
+        .await
+        .expect("dock still receives global dock-event");
+    assert_eq!(dock_ev.get("eventType").and_then(|v| v.as_str()), Some("sub"));
+
+    let captured = String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
+    assert!(
+        captured.contains("source=studio-test-alert")
+            && captured.contains("fanout_mode=single_profile"),
+        "studio test path must log source and fanout mode; got:\n{captured}"
+    );
 
     handle.abort();
 }

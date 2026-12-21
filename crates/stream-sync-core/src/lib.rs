@@ -109,6 +109,7 @@ pub mod test_support {
     pub use crate::delegated_secrets::authority_gates::{
         install as install_delegated_authority_gate, DelegatedAuthorityBoundary,
     };
+    pub use crate::twitch::eventsub_notification_integration_hook as handle_eventsub_notification;
     pub use crate::twitch::identity_commit::{
         rollback_superseded_apply, DurableApplySnapshot, LiveApplySnapshot,
     };

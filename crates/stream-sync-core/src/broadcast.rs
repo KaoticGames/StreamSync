@@ -970,4 +970,158 @@ mod tests {
             "revoked sender stays out of private audience"
         );
     }
+
+    #[derive(Clone)]
+    struct FanoutLogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for FanoutLogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FanoutLogCapture {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn fanout_telemetry_log_string(buf: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>) -> String {
+        String::from_utf8_lossy(&buf.lock().unwrap()).into_owned()
+    }
+
+    fn install_fanout_log_capture() -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = FanoutLogCapture(buf.clone());
+        let _ = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(writer)
+            .try_init();
+        buf
+    }
+
+    fn assert_fanout_summary_line(
+        log: &str,
+        profile_id: &str,
+        audience: &str,
+        delivered: u32,
+        failed: u32,
+    ) {
+        assert!(
+            log.contains("delivery_id=") && log.contains("source=") && log.contains("event_type="),
+            "expected structured fanout summary; got:\n{log}"
+        );
+        assert!(
+            log.contains(&format!("profile_id={profile_id}")),
+            "missing profile bucket {profile_id} in:\n{log}"
+        );
+        assert!(
+            log.contains(&format!("audience={audience}")),
+            "missing audience {audience} in:\n{log}"
+        );
+        assert!(
+            log.contains(&format!("delivered={delivered}")),
+            "delivered={delivered} not found in:\n{log}"
+        );
+        assert!(
+            log.contains(&format!("failed_or_timeout={failed}")),
+            "failed_or_timeout={failed} not found in:\n{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn fanout_telemetry_mixed_audiences_h_h2_counts_and_slow_prune() {
+        let log_buf = install_fanout_log_capture();
+        let hub = FeedHub::new();
+        let profile = "H&H2";
+        let entered = Arc::new(Barrier::new(2));
+        let slow = MockSender::hanging(entered.clone());
+        let (healthy_overlay, mut healthy_overlay_rx) = MockSender::healthy();
+        let (healthy_dock, mut healthy_dock_rx) = MockSender::healthy();
+        register_mock_client(
+            &hub,
+            profile,
+            FeedAudience::PublicOverlay,
+            slow.clone(),
+            None,
+        )
+        .await;
+        register_mock_client(
+            &hub,
+            profile,
+            FeedAudience::PublicOverlay,
+            healthy_overlay.clone(),
+            None,
+        )
+        .await;
+        register_mock_client(
+            &hub,
+            profile,
+            FeedAudience::ReadOnlyDock,
+            healthy_dock.clone(),
+            None,
+        )
+        .await;
+
+        let event = serde_json::json!({
+            "type": "event-alert",
+            "deliveryId": "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee",
+            "source": "live-twitch-eventsub",
+            "eventType": "sub",
+        });
+        let hub_for_task = hub.clone();
+        let broadcast = tokio::spawn(async move { hub_for_task.broadcast_all(&event).await });
+        entered.wait().await;
+        let _ = recv_message_soon(&mut healthy_overlay_rx).await;
+        let _ = recv_message_soon(&mut healthy_dock_rx).await;
+        tokio::time::timeout(Duration::from_millis(400), broadcast)
+            .await
+            .expect("broadcast completes")
+            .expect("task");
+        assert_eq!(hub.client_count(profile).await, 2);
+
+        let log = fanout_telemetry_log_string(&log_buf);
+        assert_fanout_summary_line(&log, profile, "public-overlay", 1, 1);
+        assert_fanout_summary_line(&log, profile, "readonly-dock", 1, 0);
+    }
+
+    #[tokio::test]
+    async fn fanout_telemetry_zero_public_overlay_recipients_explicit() {
+        let log_buf = install_fanout_log_capture();
+        let hub = FeedHub::new();
+        let profile = "H&H2";
+        let (dock_only, mut dock_rx) = MockSender::healthy();
+        register_mock_client(
+            &hub,
+            profile,
+            FeedAudience::ReadOnlyDock,
+            dock_only,
+            None,
+        )
+        .await;
+
+        let event = serde_json::json!({
+            "type": "event-alert",
+            "deliveryId": "bbbbbbbb-bbbb-4ccc-dddd-eeeeeeeeeeee",
+            "source": "live-twitch-eventsub",
+            "eventType": "sub",
+        });
+        hub.broadcast_all(&event).await;
+        let _ = recv_message_soon(&mut dock_rx).await;
+
+        let log = fanout_telemetry_log_string(&log_buf);
+        assert!(
+            log.contains("public-overlay")
+                && (log.contains("delivered=0") || log.contains("total_overlay_recipients=0")),
+            "zero public-overlay recipients must be explicit; got:\n{log}"
+        );
+        assert_fanout_summary_line(&log, profile, "readonly-dock", 1, 0);
+    }
 }
