@@ -244,34 +244,44 @@ impl FeedHub {
         self.broadcast_all_while(event, || true).await;
     }
 
-    /// Broadcast with a per-send gate. Returns false if the gate rejected mid-fanout.
-    pub async fn broadcast_all_while<F>(&self, event: &serde_json::Value, mut gate: F) -> bool
+    fn fanout_all_profiles_snapshot(
+        map: &HashMap<String, Vec<FeedClient>>,
+    ) -> (Vec<FanoutRecipient>, Vec<String>) {
+        let mut recipients = Vec::new();
+        let mut profiles = Vec::new();
+        for (profile_id, clients) in map.iter() {
+            if !clients.is_empty() {
+                profiles.push(profile_id.clone());
+            }
+            for client in clients {
+                recipients.push(FanoutRecipient {
+                    profile_id: profile_id.clone(),
+                    audience: client.audience,
+                    sender: client.sender.clone(),
+                });
+            }
+        }
+        profiles.sort();
+        (recipients, profiles)
+    }
+
+    async fn snapshot_all_profiles_fanout(&self) -> (Vec<FanoutRecipient>, Vec<String>) {
+        let map = self.inner.read().await;
+        Self::fanout_all_profiles_snapshot(&map)
+    }
+
+    /// Single map read, then send/count/prune/log from that snapshot only.
+    async fn broadcast_all_from_fanout_snapshot<F>(
+        &self,
+        event: &serde_json::Value,
+        payload: String,
+        recipients: Vec<FanoutRecipient>,
+        profiles_with_clients: Vec<String>,
+        mut gate: F,
+    ) -> bool
     where
         F: FnMut() -> bool,
     {
-        let payload = match serde_json::to_string(event) {
-            Ok(s) => s,
-            Err(_) => return true,
-        };
-        let (recipients, profiles_with_clients): (Vec<FanoutRecipient>, Vec<String>) = {
-            let map = self.inner.read().await;
-            let mut snapshot = Vec::new();
-            let mut profiles = Vec::new();
-            for (profile_id, clients) in map.iter() {
-                if !clients.is_empty() {
-                    profiles.push(profile_id.clone());
-                }
-                for client in clients {
-                    snapshot.push(FanoutRecipient {
-                        profile_id: profile_id.clone(),
-                        audience: client.audience,
-                        sender: client.sender.clone(),
-                    });
-                }
-            }
-            profiles.sort();
-            (snapshot, profiles)
-        };
         let mut gate_failed = false;
         let mut fanout_futures = Vec::new();
         for recipient in recipients {
@@ -310,6 +320,54 @@ impl FeedHub {
         }
         log_broadcast_all_fanout(event, &buckets, &profiles_with_clients);
         !gate_failed
+    }
+
+    /// Observe recipient count from one client-map snapshot, then fan out. If JSON serialization
+    /// fails, returns immediately and does not call `before_send` (same early exit as `broadcast_all_while`).
+    pub fn broadcast_all_observed<F: FnOnce(usize)>(
+        &self,
+        event: &serde_json::Value,
+        before_send: F,
+    ) -> impl std::future::Future<Output = ()> {
+        let hub = self.clone();
+        let event = event.clone();
+        async move {
+            let payload = match serde_json::to_string(&event) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            let (recipients, profiles_with_clients) = hub.snapshot_all_profiles_fanout().await;
+            before_send(recipients.len());
+            let _ = hub
+                .broadcast_all_from_fanout_snapshot(
+                    &event,
+                    payload,
+                    recipients,
+                    profiles_with_clients,
+                    || true,
+                )
+                .await;
+        }
+    }
+
+    /// Broadcast with a per-send gate. Returns false if the gate rejected mid-fanout.
+    pub async fn broadcast_all_while<F>(&self, event: &serde_json::Value, mut gate: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let payload = match serde_json::to_string(event) {
+            Ok(s) => s,
+            Err(_) => return true,
+        };
+        let (recipients, profiles_with_clients) = self.snapshot_all_profiles_fanout().await;
+        self.broadcast_all_from_fanout_snapshot(
+            event,
+            payload,
+            recipients,
+            profiles_with_clients,
+            &mut gate,
+        )
+        .await
     }
 
     async fn broadcast_to_audiences(
@@ -1432,7 +1490,8 @@ mod snapshot_observed_tests {
         })
         .await;
 
-        let log = String::from_utf8_lossy(&buf.lock().unwrap());
+        let bytes = buf.lock().unwrap();
+        let log = String::from_utf8_lossy(&bytes);
         assert_eq!(
             count_fanout_bucket_lines(&log),
             0,
@@ -1461,6 +1520,7 @@ mod snapshot_observed_tests {
 
         let ordered_for_callback = ordered.clone();
         let hub_for_task = hub.clone();
+        let hub_inner = hub_for_task.inner.clone();
         let broadcast = tokio::spawn(
             async move {
                 hub_for_task
@@ -1473,7 +1533,7 @@ mod snapshot_observed_tests {
                         assert_eq!(overlay_watch.received_count(), 0);
                         assert_eq!(dock_watch.received_count(), 0);
                         assert!(
-                            hub_for_task.inner.try_write().is_ok(),
+                            hub_inner.try_write().is_ok(),
                             "snapshot guard must be released before before_send callback"
                         );
                     })
@@ -1545,7 +1605,8 @@ mod snapshot_observed_tests {
         .await;
         let _ = overlay_rx.recv().await;
 
-        let log = String::from_utf8_lossy(&buf.lock().unwrap());
+        let bytes = buf.lock().unwrap();
+        let log = String::from_utf8_lossy(&bytes);
         let mut public_matches = 0usize;
         let mut dock_matches = 0usize;
         for line in fanout_delivery_lines(&log) {

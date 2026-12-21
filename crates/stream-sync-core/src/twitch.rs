@@ -4137,46 +4137,44 @@ async fn broadcast_stamped_eventsub_alert_pair(
     acceptance: EventsubAcceptanceMeta<'_>,
 ) {
     let delivery_id = stamp_event_alert(&mut alert, AlertSource::LiveTwitchEventsub);
-    let has_feed_clients = feed.has_any_clients().await;
-    match acceptance {
-        EventsubAcceptanceMeta::Subscription {
-            tier_class,
-            is_gift,
-        } => {
-            if has_feed_clients {
-                log_eventsub_accepted(
-                    &delivery_id,
-                    sub_type,
-                    overlay_event_type,
-                    tier_class,
-                    is_gift,
-                );
+    feed.broadcast_all_observed(&alert, |n| {
+        match acceptance {
+            EventsubAcceptanceMeta::Subscription {
+                tier_class,
+                is_gift,
+            } => {
+                if n > 0 {
+                    log_eventsub_accepted(
+                        &delivery_id,
+                        sub_type,
+                        overlay_event_type,
+                        tier_class,
+                        is_gift,
+                    );
+                } else {
+                    log_eventsub_accepted_with_empty_fanout(
+                        &delivery_id,
+                        sub_type,
+                        overlay_event_type,
+                        tier_class,
+                        is_gift,
+                    );
+                }
             }
-            feed.broadcast_all(&alert).await;
-            if !has_feed_clients {
-                log_eventsub_accepted_with_empty_fanout(
-                    &delivery_id,
-                    sub_type,
-                    overlay_event_type,
-                    tier_class,
-                    is_gift,
-                );
-            }
-        }
-        EventsubAcceptanceMeta::Common => {
-            if has_feed_clients {
-                log_eventsub_accepted_common(&delivery_id, sub_type, overlay_event_type);
-            }
-            feed.broadcast_all(&alert).await;
-            if !has_feed_clients {
-                log_eventsub_accepted_common_with_empty_fanout(
-                    &delivery_id,
-                    sub_type,
-                    overlay_event_type,
-                );
+            EventsubAcceptanceMeta::Common => {
+                if n > 0 {
+                    log_eventsub_accepted_common(&delivery_id, sub_type, overlay_event_type);
+                } else {
+                    log_eventsub_accepted_common_with_empty_fanout(
+                        &delivery_id,
+                        sub_type,
+                        overlay_event_type,
+                    );
+                }
             }
         }
-    }
+    })
+    .await;
     stamp_dock_correlation(&mut dock, &delivery_id);
     feed.broadcast_all(&dock).await;
 }

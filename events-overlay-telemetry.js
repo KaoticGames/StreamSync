@@ -20,9 +20,6 @@
     "no_variations",
     "queue_full_drop_newest",
     "sound_play_failed",
-    "font_load_timeout",
-    "ws_parse_error",
-    "missing_delivery_id",
   ]);
 
   function isUuid(id) {

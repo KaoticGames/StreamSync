@@ -175,6 +175,18 @@ pub fn log_broadcast_all_fanout(
                 counts.failed_or_timeout,
             ));
         }
+        let private_key = FanoutBucketKey {
+            profile_id: profile_id.clone(),
+            audience: FeedAudience::PrivateControlDock,
+        };
+        if let Some(counts) = buckets.get(&private_key) {
+            info_delivery_line(format!(
+                "delivery_id={delivery_id} profile_id={profile_id:?} audience={} delivered={} failed_or_timeout={} source={source} event_type={event_type}",
+                audience_log_str(FeedAudience::PrivateControlDock),
+                counts.delivered,
+                counts.failed_or_timeout,
+            ));
+        }
     }
 }
 
@@ -216,9 +228,6 @@ const OVERLAY_TELEMETRY_REASONS: &[&str] = &[
     "no_variations",
     "queue_full_drop_newest",
     "sound_play_failed",
-    "font_load_timeout",
-    "ws_parse_error",
-    "missing_delivery_id",
 ];
 
 pub struct OverlayTelemetryConnection {
