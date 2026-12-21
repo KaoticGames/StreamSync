@@ -34,6 +34,16 @@
   // Monotonic play generation — stale async must not mutate a newer alert.
   // If events-alert-delivery.js failed to load (OBS cache), keep the overlay alive.
   const deliveryApi = window.StreamSyncAlertDelivery;
+  const telemetryApi = window.StreamSyncOverlayTelemetry;
+  let feedWs = null;
+  let reportTelemetry = function _noopTelemetry() {};
+  function safeTelemetry(phase, deliveryId, reason, extras) {
+    try {
+      if (deliveryId) reportTelemetry(phase, deliveryId, reason, extras);
+    } catch {
+      /* telemetry must never break alerts */
+    }
+  }
   const alertGen =
     deliveryApi && typeof deliveryApi.createGenerationGate === "function"
       ? deliveryApi.createGenerationGate()
@@ -339,6 +349,7 @@
     );
     const json = await res.json();
     cfg = json?.config || json?.profile || null;
+    const exists = Boolean(json && json.exists);
 
     const w = Number(cfg?.stage?.w || 1280);
     const h = Number(cfg?.stage?.h || 720);
@@ -348,6 +359,7 @@
     }
     rescaleStage();
     preloadConfigFonts();
+    return { exists };
   }
 
   function preloadConfigFonts() {
@@ -846,11 +858,23 @@
   // Render alert
   // -------------------------
 
-  async function showAlert(eventType, variables, variationId, soundVolumeOverride) {
-    if (!cfg) return;
+  async function showAlert(
+    eventType,
+    variables,
+    variationId,
+    soundVolumeOverride,
+    deliveryId
+  ) {
+    if (!cfg) {
+      safeTelemetry("variation_skipped", deliveryId, "no_config");
+      return;
+    }
 
     const v = pickVariation(eventType, variationId, variables);
-    if (!v) return;
+    if (!v) {
+      safeTelemetry("variation_skipped", deliveryId, "no_variations");
+      return;
+    }
 
     const basePlacement = effectivePlacement(eventType);
     const tEff = effectiveText(eventType, v);
@@ -867,6 +891,7 @@
     // New accepted play — bump gen so any in-flight stale play stops mutating.
     const gen = alertGen.begin();
     hideAll();
+    safeTelemetry("render_started", deliveryId, null);
 
     const anim = effectiveAnimationInOut(eventType, v);
     const stageSize = getStageSize();
@@ -880,11 +905,19 @@
         if (soundVolumeOverride != null) vol = soundVolumeOverride;
         audio.volume = vol;
         await audio.play();
-        if (!alertGen.isCurrent(gen)) return;
+        if (!alertGen.isCurrent(gen)) {
+          safeTelemetry("render_stale_aborted", deliveryId, null);
+          return;
+        }
       }
-    } catch {}
+    } catch {
+      safeTelemetry("render_failed", deliveryId, "sound_play_failed");
+    }
 
-    if (!alertGen.isCurrent(gen)) return;
+    if (!alertGen.isCurrent(gen)) {
+      safeTelemetry("render_stale_aborted", deliveryId, null);
+      return;
+    }
 
     // --- VISUAL (image or video; placement from base) ---
     const imgSrc = effectiveImageSrc(eventType, v);
@@ -912,7 +945,10 @@
         : (meta.googleFamily || tEff.fontFamily || "");
 
     await waitForFont(waitFam, tEff.fontWeight || 400);
-    if (!alertGen.isCurrent(gen)) return;
+    if (!alertGen.isCurrent(gen)) {
+      safeTelemetry("render_stale_aborted", deliveryId, null);
+      return;
+    }
 
     // Apply style after font is ready
     applyTextStyleFromText(tEff);
@@ -930,7 +966,10 @@
         });
       });
     });
-    if (!rafStillCurrent) return;
+    if (!rafStillCurrent) {
+      safeTelemetry("render_stale_aborted", deliveryId, null);
+      return;
+    }
     fitTextToBox(textEl, maxFs);
     applyAnimToEl(textEl, "in", anim, stageSize);
 
@@ -940,7 +979,10 @@
     );
     const outAnimMs = animSpeedToDurationMs(anim.out, anim.animSpeed);
 
-    if (!(await delayIfCurrent(durMs, gen))) return;
+    if (!(await delayIfCurrent(durMs, gen))) {
+      safeTelemetry("render_stale_aborted", deliveryId, null);
+      return;
+    }
 
     if (imgEl) {
       clearAnimClasses(imgEl);
@@ -951,24 +993,44 @@
       applyAnimToEl(textEl, "out", anim, stageSize);
     }
 
-    if (!(await delayIfCurrent(outAnimMs + 30, gen))) return;
+    if (!(await delayIfCurrent(outAnimMs + 30, gen))) {
+      safeTelemetry("render_stale_aborted", deliveryId, null);
+      return;
+    }
     hideAll();
+    safeTelemetry("render_completed", deliveryId, null);
   }
 
   // -------------------------
   // Serialized alert delivery (FIFO, one worker)
   // -------------------------
 
+  let lastEnqueueDropped = false;
   const alertDelivery =
     deliveryApi && typeof deliveryApi.createDelivery === "function"
       ? deliveryApi.createDelivery({
           maxPending: 32,
+          onDrop(info) {
+            lastEnqueueDropped = true;
+            const id =
+              info &&
+              info.alert &&
+              typeof info.alert.deliveryId === "string"
+                ? info.alert.deliveryId
+                : null;
+            safeTelemetry(
+              "queue_rejected",
+              id,
+              "queue_full_drop_newest"
+            );
+          },
           playOne(alert) {
             return showAlert(
               alert.eventType,
               alert.variables,
               alert.variationId,
-              alert.soundVolumeOverride
+              alert.soundVolumeOverride,
+              alert.deliveryId
             );
           },
         })
@@ -978,7 +1040,8 @@
               alert.eventType,
               alert.variables,
               alert.variationId,
-              alert.soundVolumeOverride
+              alert.soundVolumeOverride,
+              alert.deliveryId
             );
           },
         };
@@ -992,6 +1055,21 @@
 
   function connect() {
     const ws = new WebSocket(wsUrl);
+    feedWs = ws;
+    if (telemetryApi && typeof telemetryApi.createReporter === "function") {
+      reportTelemetry = telemetryApi.createReporter({
+        send(json) {
+          try {
+            if (feedWs && feedWs.readyState === WebSocket.OPEN) {
+              feedWs.send(JSON.stringify(json));
+            }
+          } catch {
+            /* ignore */
+          }
+        },
+        profileId,
+      });
+    }
 
     ws.addEventListener("message", async (ev) => {
       let msg;
@@ -1009,12 +1087,24 @@
       }
 
       if (msg.type !== "event-alert") return;
-      if (!shouldPlayEventAlert(msg)) return;
+      const deliveryId =
+        typeof msg.deliveryId === "string" ? msg.deliveryId : null;
+      if (deliveryId) safeTelemetry("ws_received", deliveryId, null);
+      if (!shouldPlayEventAlert(msg)) {
+        safeTelemetry("filtered_platform", deliveryId, null);
+        return;
+      }
 
       if (!cfg) {
         try {
-          await loadConfig();
+          const loaded = await loadConfig();
+          if (deliveryId) {
+            safeTelemetry("config_loaded", deliveryId, null, {
+              exists: loaded?.exists === true,
+            });
+          }
         } catch {
+          safeTelemetry("config_load_failed", deliveryId, "no_config");
           return;
         }
       }
@@ -1024,12 +1114,17 @@
       const variationId = msg.variationId || null;
       const soundVolumeOverride = extractSoundVolume(msg);
 
+      lastEnqueueDropped = false;
       alertDelivery.enqueue({
         eventType,
         variables: vars,
         variationId,
         soundVolumeOverride,
+        deliveryId,
       });
+      if (!lastEnqueueDropped) {
+        safeTelemetry("enqueued", deliveryId, null);
+      }
     });
 
     // Socket only — do not touch alertDelivery / alertGen / hideAll.

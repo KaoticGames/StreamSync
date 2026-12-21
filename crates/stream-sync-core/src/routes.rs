@@ -2163,13 +2163,18 @@ async fn post_test_alert(
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
     let sound_volume = body.get("soundVolume");
-    let alert =
+    let mut alert =
         build_test_alert_payload(platform, event_type, &variables, variation_id, sound_volume);
+    let delivery_id = crate::alert_delivery_telemetry::stamp_event_alert(
+        &mut alert,
+        crate::alert_delivery_telemetry::AlertSource::StudioTestAlert,
+    );
     if !dock_only(platform, event_type) {
         ctx.state.feed.broadcast_profile(profile_id, &alert).await;
     }
 
-    let dock = build_test_dock_event(platform, event_type, &variables);
+    let mut dock = build_test_dock_event(platform, event_type, &variables);
+    crate::alert_delivery_telemetry::stamp_dock_correlation(&mut dock, &delivery_id);
     ctx.state.feed.broadcast_all(&dock).await;
 
     Ok(Json(json!({
@@ -2225,6 +2230,8 @@ async fn handle_ws_feed(
     let mut private_auth_token = String::new();
     let mut registry_id = None;
     let mut revocation_rx: Option<tokio::sync::mpsc::UnboundedReceiver<()>> = None;
+    let mut overlay_telemetry =
+        crate::alert_delivery_telemetry::OverlayTelemetryConnection::default();
 
     ctx.state
         .feed
@@ -2326,6 +2333,9 @@ async fn handle_ws_feed(
                             .to_string(),
                     ))
                     .await;
+            }
+            Some("overlay-telemetry") => {
+                overlay_telemetry.ingest(&parsed, &profile_id, audience);
             }
             _ => {}
         }

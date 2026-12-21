@@ -1,10 +1,13 @@
 //! WebSocket fan-out with explicit audience classes for private event isolation.
 
+use crate::alert_delivery_telemetry::{
+    log_broadcast_all_fanout, log_single_profile_fanout, FanoutBucketCounts, FanoutBucketKey,
+};
 use crate::dock_capability::DockCredentialStore;
+use std::collections::HashMap;
 use axum::extract::ws::Message;
 use futures_util::{future::BoxFuture, SinkExt};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::time::Duration;
@@ -79,6 +82,12 @@ struct FeedClient {
     private_auth: Option<PrivateFeedAuth>,
 }
 
+struct FanoutRecipient {
+    profile_id: String,
+    audience: FeedAudience,
+    sender: Arc<dyn FanoutSender>,
+}
+
 #[derive(Clone)]
 struct AudienceRecipient {
     sender: Arc<dyn FanoutSender>,
@@ -127,6 +136,11 @@ impl FeedHub {
             .get(profile_id)
             .map(|c| c.len())
             .unwrap_or(0)
+    }
+
+    pub async fn has_any_clients(&self) -> bool {
+        let map = self.inner.read().await;
+        map.values().any(|clients| !clients.is_empty())
     }
 
     pub async fn broadcast_profile(&self, profile_id: &str, event: &serde_json::Value) {
@@ -239,38 +253,62 @@ impl FeedHub {
             Ok(s) => s,
             Err(_) => return true,
         };
-        let recipients: Vec<Arc<dyn FanoutSender>> = {
+        let (recipients, profiles_with_clients): (Vec<FanoutRecipient>, Vec<String>) = {
             let map = self.inner.read().await;
             let mut snapshot = Vec::new();
-            for clients in map.values() {
+            let mut profiles = Vec::new();
+            for (profile_id, clients) in map.iter() {
+                if !clients.is_empty() {
+                    profiles.push(profile_id.clone());
+                }
                 for client in clients {
-                    snapshot.push(client.sender.clone());
+                    snapshot.push(FanoutRecipient {
+                        profile_id: profile_id.clone(),
+                        audience: client.audience,
+                        sender: client.sender.clone(),
+                    });
                 }
             }
-            snapshot
+            profiles.sort();
+            (snapshot, profiles)
         };
         let mut gate_failed = false;
         let mut fanout_futures = Vec::new();
-        for sender in recipients {
+        for recipient in recipients {
             if !gate() {
                 gate_failed = true;
                 break;
             }
             let payload_for_sender = payload.clone();
+            let profile_id = recipient.profile_id.clone();
+            let audience = recipient.audience;
+            let sender = recipient.sender.clone();
             fanout_futures.push(async move {
-                let ok = FeedHub::send_text_with_timeout(sender.clone(), payload_for_sender).await;
-                (sender, ok)
+                let ok =
+                    FeedHub::send_text_with_timeout(sender.clone(), payload_for_sender).await;
+                (profile_id, audience, sender, ok)
             });
         }
         let mut failed = Vec::new();
-        for (sender, ok) in futures_util::future::join_all(fanout_futures).await {
-            if !ok {
+        let mut buckets: HashMap<FanoutBucketKey, FanoutBucketCounts> = HashMap::new();
+        for (profile_id, audience, sender, ok) in futures_util::future::join_all(fanout_futures).await
+        {
+            let key = FanoutBucketKey {
+                profile_id: profile_id.clone(),
+                audience,
+            };
+            let entry = buckets.entry(key).or_default();
+            if ok {
+                entry.delivered += 1;
+            } else {
+                entry.failed_or_timeout += 1;
                 Self::push_unique_sender(&mut failed, sender);
             }
         }
         if !failed.is_empty() {
             self.prune_failed_senders_global(&failed).await;
         }
+        log_broadcast_all_fanout(event, &buckets, &profiles_with_clients);
         !gate_failed
     }
 
@@ -322,7 +360,8 @@ impl FeedHub {
             fanout_senders.push(recipient.sender);
         }
 
-        let failed_fanout = Self::send_payload_concurrently(fanout_senders, &payload).await;
+        let (delivered, failed_fanout) =
+            Self::send_payload_concurrently_counted(fanout_senders, &payload).await;
         if !failed_fanout.is_empty() {
             self.prune_profile_senders(profile_id, &failed_fanout).await;
         }
@@ -335,6 +374,8 @@ impl FeedHub {
                 self.prune_profile_senders(profile_id, &failed_close).await;
             }
         }
+
+        log_single_profile_fanout(event, profile_id, delivered, failed_fanout.len() as u32);
     }
 
     fn push_unique_sender(list: &mut Vec<Arc<dyn FanoutSender>>, sender: Arc<dyn FanoutSender>) {
@@ -357,10 +398,10 @@ impl FeedHub {
         }
     }
 
-    async fn send_payload_concurrently(
+    async fn send_payload_concurrently_counted(
         senders: Vec<Arc<dyn FanoutSender>>,
         payload: &str,
-    ) -> Vec<Arc<dyn FanoutSender>> {
+    ) -> (u32, Vec<Arc<dyn FanoutSender>>) {
         let mut fanout_futures = Vec::new();
         for sender in senders {
             let payload_for_sender = payload.to_string();
@@ -370,12 +411,15 @@ impl FeedHub {
             });
         }
         let mut failed = Vec::new();
+        let mut delivered = 0u32;
         for (sender, ok) in futures_util::future::join_all(fanout_futures).await {
-            if !ok {
+            if ok {
+                delivered += 1;
+            } else {
                 Self::push_unique_sender(&mut failed, sender);
             }
         }
-        failed
+        (delivered, failed)
     }
 
     async fn close_senders_concurrently(

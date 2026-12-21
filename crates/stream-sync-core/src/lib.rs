@@ -8,6 +8,7 @@ compile_error!(
     "the `lifecycle-test-support` feature is only available in debug builds (not release/optimized)"
 );
 
+mod alert_delivery_telemetry;
 mod app_state;
 mod broadcast;
 mod config_types;

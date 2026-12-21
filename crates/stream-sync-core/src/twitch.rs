@@ -1,6 +1,10 @@
 //! Twitch OAuth, Helix, IRC chat, EventSub (port of overlay-server/server.js Twitch stack).
 
 use crate::app_state::AppState;
+use crate::alert_delivery_telemetry::{
+    log_eventsub_accepted, log_eventsub_accepted_with_empty_fanout, stamp_dock_correlation,
+    stamp_event_alert, twitch_sub_tier_class, AlertSource,
+};
 use crate::broadcast::{make_dock_event, FeedHub};
 use crate::config_types::{
     DelegatedSessionFile, TwitchActiveMode, TwitchActiveModeFile, TwitchTokenFile,
@@ -4153,20 +4157,45 @@ async fn handle_eventsub_notification(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let tier = event.get("tier").cloned().unwrap_or(Value::Null);
-            feed
-                .broadcast_all(&json!({
-                    "type": "event-alert",
-                    "eventType": overlay_ty,
-                    "data": { "variables": normalize_event_variables(&json!({ "name": user, "amount": tier })) },
-                }))
-                .await;
-            feed.broadcast_all(&make_dock_event(
+            let is_gift = event
+                .get("is_gift")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mut alert = json!({
+                "type": "event-alert",
+                "eventType": overlay_ty,
+                "data": { "variables": normalize_event_variables(&json!({ "name": user, "amount": tier })) },
+            });
+            let delivery_id = stamp_event_alert(&mut alert, AlertSource::LiveTwitchEventsub);
+            let tier_class = twitch_sub_tier_class(&tier);
+            let has_feed_clients = feed.has_any_clients().await;
+            if has_feed_clients {
+                log_eventsub_accepted(
+                    &delivery_id,
+                    sub_type,
+                    overlay_ty,
+                    tier_class,
+                    is_gift,
+                );
+            }
+            feed.broadcast_all(&alert).await;
+            if !has_feed_clients {
+                log_eventsub_accepted_with_empty_fanout(
+                    &delivery_id,
+                    sub_type,
+                    overlay_ty,
+                    tier_class,
+                    is_gift,
+                );
+            }
+            let mut dock = make_dock_event(
                 dock_ty,
                 &format_sub_dock_detail(user, &tier),
                 Some("Sub"),
                 None,
-            ))
-            .await;
+            );
+            stamp_dock_correlation(&mut dock, &delivery_id);
+            feed.broadcast_all(&dock).await;
         }
         "channel.cheer" => {
             let user = event
