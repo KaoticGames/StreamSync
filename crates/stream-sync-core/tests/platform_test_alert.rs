@@ -1,6 +1,8 @@
 //! Integration tests for platform-aware Events Studio test-alert API.
 
+use axum::extract::Request;
 use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -9,6 +11,7 @@ use std::time::Duration;
 use stream_sync_core::{KickTokenFile, OverlayConfig, OverlayServer, CONTROL_TOKEN_HEADER};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
+use tracing::dispatcher::Dispatch;
 use tracing::instrument::WithSubscriber;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -27,6 +30,7 @@ fn test_userdata_dir() -> PathBuf {
 
 async fn spawn_test_server_mode(
     readonly: bool,
+    server_dispatch: Option<Dispatch>,
 ) -> (
     u16,
     std::sync::Arc<stream_sync_core::AppState>,
@@ -54,12 +58,27 @@ async fn spawn_test_server_mode(
         .build_app()
         .await
         .expect("build_app");
-    let handle = tokio::spawn(
-        async move {
+    let mut router = router;
+    let serve_dispatch = server_dispatch.clone();
+    if let Some(dispatch) = server_dispatch {
+        router = router.layer(middleware::from_fn(
+            move |req: Request, next: Next| {
+                let dispatch = dispatch.clone();
+                async move { next.run(req).with_subscriber(dispatch).await }
+            },
+        ));
+    }
+    let handle = match serve_dispatch {
+        Some(dispatch) => tokio::spawn(
+            async move {
+                axum::serve(listener, router).await.ok();
+            }
+            .with_subscriber(dispatch),
+        ),
+        None => tokio::spawn(async move {
             axum::serve(listener, router).await.ok();
-        }
-        .with_current_subscriber(),
-    );
+        }),
+    };
     tokio::time::sleep(Duration::from_millis(100)).await;
     (port, state, handle)
 }
@@ -169,7 +188,7 @@ async fn clear_platform_links(state: &std::sync::Arc<stream_sync_core::AppState>
 
 #[tokio::test]
 async fn kick_follow_emits_kick_platform() {
-    let (port, state, handle) = spawn_test_server_mode(false).await;
+    let (port, state, handle) = spawn_test_server_mode(false, None).await;
     seed_kick_linked(&state).await;
 
     let mut ws = connect_feed_ws(port, "default").await;
@@ -205,7 +224,7 @@ async fn kick_follow_emits_kick_platform() {
 
 #[tokio::test]
 async fn twitch_dock_event_platform() {
-    let (port, state, handle) = spawn_test_server_mode(false).await;
+    let (port, state, handle) = spawn_test_server_mode(false, None).await;
     seed_twitch_connected(&state).await;
 
     let mut ws = connect_feed_ws(port, "default").await;
@@ -240,7 +259,7 @@ async fn twitch_dock_event_platform() {
 
 #[tokio::test]
 async fn events_studio_platform_helper_is_served() {
-    let (port, _state, handle) = spawn_test_server_mode(false).await;
+    let (port, _state, handle) = spawn_test_server_mode(false, None).await;
     let client = reqwest::Client::new();
 
     let studio = client
@@ -290,7 +309,7 @@ async fn events_studio_platform_helper_is_served() {
 
 #[tokio::test]
 async fn kick_kicks_and_redeem_match_production_shapes() {
-    let (port, state, handle) = spawn_test_server_mode(false).await;
+    let (port, state, handle) = spawn_test_server_mode(false, None).await;
     seed_kick_linked(&state).await;
 
     let mut ws = connect_feed_ws(port, "default").await;
@@ -352,7 +371,7 @@ async fn kick_kicks_and_redeem_match_production_shapes() {
 
 #[tokio::test]
 async fn fail_closed() {
-    let (port, state, handle) = spawn_test_server_mode(false).await;
+    let (port, state, handle) = spawn_test_server_mode(false, None).await;
     clear_platform_links(&state).await;
 
     let mut ws = connect_feed_ws(port, "default").await;
@@ -484,25 +503,30 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for StudioLogCapture {
     }
 }
 
-/// Per-test scoped subscriber (no global `try_init`). Studio telemetry test uses
-/// `#[tokio::test(flavor = "current_thread")]` so spawned server tasks stay on this thread.
+/// Per-test scoped subscriber (no global `try_init`). The studio telemetry test
+/// binds this dispatch to the Axum serve future and each HTTP request handler.
 struct StudioLogCaptureGuard {
     buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    dispatch: Dispatch,
     _subscriber_guard: tracing::subscriber::DefaultGuard,
 }
 
 fn begin_studio_log_capture() -> StudioLogCaptureGuard {
     let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let writer = StudioLogCapture(buf.clone());
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .without_time()
-        .with_max_level(tracing::Level::INFO)
-        .with_writer(writer)
-        .finish();
+    let subscriber = std::sync::Arc::new(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(writer)
+            .finish(),
+    );
+    let dispatch = Dispatch::new(subscriber.clone());
     let guard = tracing::subscriber::set_default(subscriber);
     StudioLogCaptureGuard {
         buf,
+        dispatch,
         _subscriber_guard: guard,
     }
 }
@@ -580,12 +604,13 @@ async fn recv_alert_or_none(
     recv_json_of_type(ws, timeout_ms, "event-alert").await
 }
 
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test]
 async fn studio_live_test_alert_profile_scoped_with_source_and_fanout_mode() {
     let capture = begin_studio_log_capture();
     let log_buf = capture.buf.clone();
+    let server_dispatch = capture.dispatch.clone();
     let _capture = capture;
-    let (port, state, handle) = spawn_test_server_mode(false).await;
+    let (port, state, handle) = spawn_test_server_mode(false, Some(server_dispatch)).await;
     seed_twitch_connected(&state).await;
 
     let profile = "H&H2";

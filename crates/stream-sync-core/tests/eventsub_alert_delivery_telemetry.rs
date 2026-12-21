@@ -19,6 +19,8 @@ static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 static TEST_SETUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const PII_PROBE_USER: &str = "ZzTelemetryPiiProbeUser_9xQ";
+const PII_PROBE_MSG: &str = "ZzTelemetryPiiProbeMsg_9xQ";
+const PII_PROBE_RECIPIENT: &str = "ZzTelemetryPiiProbeRecipient_9xQ";
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -328,24 +330,111 @@ fn assert_subscribe_stamping(alert: &Value, dock: &Value, log_buf: &Arc<Mutex<Ve
     );
 }
 
-async fn run_subscribe_case(event: Value, log_buf: Arc<Mutex<Vec<u8>>>) {
+fn assert_live_eventsub_stamping(
+    alert: &Value,
+    dock: &Value,
+    log_buf: &Arc<Mutex<Vec<u8>>>,
+    sub_type: &str,
+    event_type: &str,
+    dock_event_type: &str,
+    acceptance_extra: &[(&str, &str)],
+    pii_probes: &[&str],
+) {
+    assert_eq!(alert.get("type").and_then(|v| v.as_str()), Some("event-alert"));
+    assert_eq!(alert.get("eventType").and_then(|v| v.as_str()), Some(event_type));
+    assert_delivery_id_field(alert, "deliveryId");
+    assert_eq!(
+        alert.get("source").and_then(|v| v.as_str()),
+        Some("live-twitch-eventsub")
+    );
+
+    assert_eq!(dock.get("type").and_then(|v| v.as_str()), Some("dock-event"));
+    assert_eq!(
+        dock.get("eventType").and_then(|v| v.as_str()),
+        Some(dock_event_type)
+    );
+    assert_delivery_id_field(dock, "alertDeliveryId");
+    assert_eq!(
+        alert.get("deliveryId").and_then(|v| v.as_str()),
+        dock.get("alertDeliveryId").and_then(|v| v.as_str())
+    );
+
+    let delivery_id = alert
+        .get("deliveryId")
+        .and_then(|v| v.as_str())
+        .expect("deliveryId present after field check");
+    let captured = logs(log_buf);
+
+    let mut acceptance_required = vec![
+        ("phase", "eventsub_accepted"),
+        ("delivery_id", delivery_id),
+        ("sub_type", sub_type),
+        ("event_type", event_type),
+        ("source", "live-twitch-eventsub"),
+    ];
+    acceptance_required.extend(acceptance_extra.iter().copied());
+    let acceptance_refs: Vec<(&str, &str)> = acceptance_required
+        .iter()
+        .map(|(k, v)| (*k, *v))
+        .collect();
+    assert_exactly_one_telemetry_line(
+        &captured,
+        &acceptance_refs,
+        "EventSub acceptance log",
+    );
+
+    let fanout_line = assert_exactly_one_telemetry_line(
+        &captured,
+        &[
+            ("delivery_id", delivery_id),
+            ("profile_id", "H&H2"),
+            ("audience", "public-overlay"),
+        ],
+        "fanout summary for public-overlay",
+    );
+    assert_eq!(
+        fanout_line.get("delivery_id").map(String::as_str),
+        Some(delivery_id),
+        "fanout delivery_id must match event-alert deliveryId"
+    );
+    assert_eq!(
+        fanout_line.get("event_type").map(String::as_str),
+        Some(event_type)
+    );
+
+    assert_log_contains_delivery_telemetry(&captured, delivery_id);
+    for probe in pii_probes {
+        assert!(
+            !captured.contains(probe),
+            "logs must not contain PII probe {probe} after telemetry for delivery_id={delivery_id};\n{captured}"
+        );
+    }
+}
+
+async fn run_eventsub_server_case(
+    sub_type: &str,
+    event: Value,
+    log_buf: Arc<Mutex<Vec<u8>>>,
+    assert_fn: impl FnOnce(&Value, &Value, &Arc<Mutex<Vec<u8>>>),
+) {
     let (port, state, handle) = spawn_server().await;
     let profile = "H&H2";
     let mut ws = connect_feed(port, profile).await;
     drain_bootstrap(&mut ws).await;
 
-    handle_eventsub_notification(
-        &state,
-        &state.feed,
-        "channel.subscribe",
-        &event,
-    )
-    .await;
+    handle_eventsub_notification(&state, &state.feed, sub_type, &event).await;
 
     let alert = recv_typed(&mut ws, "event-alert").await;
     let dock = recv_typed(&mut ws, "dock-event").await;
-    assert_subscribe_stamping(&alert, &dock, &log_buf);
+    assert_fn(&alert, &dock, &log_buf);
     handle.abort();
+}
+
+async fn run_subscribe_case(event: Value, log_buf: Arc<Mutex<Vec<u8>>>) {
+    run_eventsub_server_case("channel.subscribe", event, log_buf, |alert, dock, log_buf| {
+        assert_subscribe_stamping(alert, dock, log_buf);
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -416,4 +505,159 @@ async fn minimal_app_state_subscribe_fanout_without_server() {
         !captured.contains(PII_PROBE_USER),
         "logs must not contain viewer username after telemetry for delivery_id={delivery_id};\n{captured}"
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn twitch_follow_stamps_delivery_and_correlates_dock() {
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
+    let event = json!({ "user_name": PII_PROBE_USER });
+    run_eventsub_server_case("channel.follow", event, log_buf, |alert, dock, log_buf| {
+        assert_eq!(dock.get("label").and_then(|v| v.as_str()), Some("Follow"));
+        let vars = &alert["data"]["variables"];
+        assert!(vars.get("name").is_some());
+        assert_live_eventsub_stamping(
+            alert,
+            dock,
+            log_buf,
+            "channel.follow",
+            "follow",
+            "follow",
+            &[],
+            &[PII_PROBE_USER],
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn twitch_cheer_stamps_delivery_and_correlates_dock() {
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
+    let event = json!({ "user_name": PII_PROBE_USER, "bits": 500 });
+    run_eventsub_server_case("channel.cheer", event, log_buf, |alert, dock, log_buf| {
+        assert_eq!(alert.get("eventType").and_then(|v| v.as_str()), Some("cheer"));
+        assert_eq!(dock.get("eventType").and_then(|v| v.as_str()), Some("bits"));
+        assert_eq!(dock.get("label").and_then(|v| v.as_str()), Some("Bits"));
+        assert_eq!(
+            alert["data"]["variables"].get("amount").and_then(|v| v.as_u64()),
+            Some(500)
+        );
+        assert_live_eventsub_stamping(
+            alert,
+            dock,
+            log_buf,
+            "channel.cheer",
+            "cheer",
+            "bits",
+            &[],
+            &[PII_PROBE_USER],
+        );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn twitch_resub_message_stamps_delivery_and_correlates_dock() {
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
+    let event = json!({
+        "user_name": PII_PROBE_USER,
+        "tier": "1000",
+        "cumulative_months": 12,
+        "message": { "text": PII_PROBE_MSG },
+    });
+    run_eventsub_server_case(
+        "channel.subscription.message",
+        event,
+        log_buf,
+        |alert, dock, log_buf| {
+            assert_eq!(dock.get("label").and_then(|v| v.as_str()), Some("Resub"));
+            let vars = &alert["data"]["variables"];
+            assert_eq!(vars.get("months").and_then(|v| v.as_u64()), Some(12));
+            assert_eq!(vars.get("input").and_then(|v| v.as_str()), Some(PII_PROBE_MSG));
+            assert_live_eventsub_stamping(
+                alert,
+                dock,
+                log_buf,
+                "channel.subscription.message",
+                "resub",
+                "resub",
+                &[],
+                &[PII_PROBE_USER, PII_PROBE_MSG],
+            );
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn twitch_subscription_gift_stamps_delivery_and_correlates_dock() {
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
+    let event = json!({
+        "user_name": PII_PROBE_USER,
+        "recipient_user_name": PII_PROBE_RECIPIENT,
+        "total": 5,
+        "tier": "1000",
+    });
+    run_eventsub_server_case(
+        "channel.subscription.gift",
+        event,
+        log_buf,
+        |alert, dock, log_buf| {
+            assert_eq!(alert.get("eventType").and_then(|v| v.as_str()), Some("gift"));
+            assert_eq!(dock.get("eventType").and_then(|v| v.as_str()), Some("gift"));
+            assert_eq!(dock.get("label").and_then(|v| v.as_str()), Some("Gift"));
+            let vars = &alert["data"]["variables"];
+            assert_eq!(
+                vars.get("recipient").and_then(|v| v.as_str()),
+                Some(PII_PROBE_RECIPIENT)
+            );
+            assert_live_eventsub_stamping(
+                alert,
+                dock,
+                log_buf,
+                "channel.subscription.gift",
+                "gift",
+                "gift",
+                &[],
+                &[PII_PROBE_USER, PII_PROBE_RECIPIENT],
+            );
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn twitch_raid_stamps_delivery_and_correlates_dock() {
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
+    let event = json!({
+        "from_broadcaster_user_name": PII_PROBE_USER,
+        "viewers": 42,
+    });
+    run_eventsub_server_case("channel.raid", event, log_buf, |alert, dock, log_buf| {
+        assert_eq!(dock.get("label").and_then(|v| v.as_str()), Some("Raid"));
+        assert_eq!(
+            alert["data"]["variables"].get("amount").and_then(|v| v.as_u64()),
+            Some(42)
+        );
+        assert_live_eventsub_stamping(
+            alert,
+            dock,
+            log_buf,
+            "channel.raid",
+            "raid",
+            "raid",
+            &[],
+            &[PII_PROBE_USER],
+        );
+    })
+    .await;
 }
