@@ -74,6 +74,18 @@ pub fn log_eventsub_accepted(
     ));
 }
 
+/// Acceptance line for EventSub alerts that are not subscription-tier metadata (follow, cheer, raid).
+pub fn log_eventsub_accepted_common(
+    delivery_id: &str,
+    sub_type: &str,
+    event_type: &str,
+) {
+    info_delivery_line(format!(
+        "phase=eventsub_accepted delivery_id={delivery_id} sub_type={sub_type} event_type={event_type} source={}",
+        AlertSource::LiveTwitchEventsub.as_str()
+    ));
+}
+
 /// When no feed clients exist, merge acceptance + empty fanout so tests see one line per role.
 pub fn log_eventsub_accepted_with_empty_fanout(
     delivery_id: &str,
@@ -84,6 +96,17 @@ pub fn log_eventsub_accepted_with_empty_fanout(
 ) {
     info_delivery_line(format!(
         "phase=eventsub_accepted delivery_id={delivery_id} sub_type={sub_type} event_type={event_type} source={} tier_class={tier_class} is_gift={is_gift} fanout_mode=all_profiles delivered=0 failed_or_timeout=0",
+        AlertSource::LiveTwitchEventsub.as_str()
+    ));
+}
+
+pub fn log_eventsub_accepted_common_with_empty_fanout(
+    delivery_id: &str,
+    sub_type: &str,
+    event_type: &str,
+) {
+    info_delivery_line(format!(
+        "phase=eventsub_accepted delivery_id={delivery_id} sub_type={sub_type} event_type={event_type} source={} fanout_mode=all_profiles delivered=0 failed_or_timeout=0",
         AlertSource::LiveTwitchEventsub.as_str()
     ));
 }
