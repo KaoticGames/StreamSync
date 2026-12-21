@@ -29,6 +29,8 @@
   })();
 
   let cfg = null;
+  /** From the most recent successful loadConfig(); telemetry only. */
+  let configExists = false;
   let audio = null;
 
   // Monotonic play generation — stale async must not mutate a newer alert.
@@ -350,6 +352,7 @@
     const json = await res.json();
     cfg = json?.config || json?.profile || null;
     const exists = Boolean(json && json.exists);
+    configExists = exists;
 
     const w = Number(cfg?.stage?.w || 1280);
     const h = Number(cfg?.stage?.h || 720);
@@ -1097,16 +1100,17 @@
 
       if (!cfg) {
         try {
-          const loaded = await loadConfig();
-          if (deliveryId) {
-            safeTelemetry("config_loaded", deliveryId, null, {
-              exists: loaded?.exists === true,
-            });
-          }
+          await loadConfig();
         } catch {
           safeTelemetry("config_load_failed", deliveryId, "no_config");
           return;
         }
+      }
+
+      if (deliveryId) {
+        safeTelemetry("config_loaded", deliveryId, null, {
+          exists: configExists === true,
+        });
       }
 
       const eventType = msg.eventType || "follow";
