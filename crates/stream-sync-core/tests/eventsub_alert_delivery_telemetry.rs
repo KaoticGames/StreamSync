@@ -330,16 +330,27 @@ fn assert_subscribe_stamping(alert: &Value, dock: &Value, log_buf: &Arc<Mutex<Ve
     );
 }
 
+struct LiveEventsubStampingCase<'a> {
+    sub_type: &'a str,
+    event_type: &'a str,
+    dock_event_type: &'a str,
+    acceptance_extra: &'a [(&'a str, &'a str)],
+    pii_probes: &'a [&'a str],
+}
+
 fn assert_live_eventsub_stamping(
     alert: &Value,
     dock: &Value,
     log_buf: &Arc<Mutex<Vec<u8>>>,
-    sub_type: &str,
-    event_type: &str,
-    dock_event_type: &str,
-    acceptance_extra: &[(&str, &str)],
-    pii_probes: &[&str],
+    case: LiveEventsubStampingCase<'_>,
 ) {
+    let LiveEventsubStampingCase {
+        sub_type,
+        event_type,
+        dock_event_type,
+        acceptance_extra,
+        pii_probes,
+    } = case;
     assert_eq!(alert.get("type").and_then(|v| v.as_str()), Some("event-alert"));
     assert_eq!(alert.get("eventType").and_then(|v| v.as_str()), Some(event_type));
     assert_delivery_id_field(alert, "deliveryId");
@@ -521,11 +532,13 @@ async fn twitch_follow_stamps_delivery_and_correlates_dock() {
             alert,
             dock,
             log_buf,
-            "channel.follow",
-            "follow",
-            "follow",
-            &[],
-            &[PII_PROBE_USER],
+            LiveEventsubStampingCase {
+                sub_type: "channel.follow",
+                event_type: "follow",
+                dock_event_type: "follow",
+                acceptance_extra: &[],
+                pii_probes: &[PII_PROBE_USER],
+            },
         );
     })
     .await;
@@ -549,11 +562,13 @@ async fn twitch_cheer_stamps_delivery_and_correlates_dock() {
             alert,
             dock,
             log_buf,
-            "channel.cheer",
-            "cheer",
-            "bits",
-            &[],
-            &[PII_PROBE_USER],
+            LiveEventsubStampingCase {
+                sub_type: "channel.cheer",
+                event_type: "cheer",
+                dock_event_type: "bits",
+                acceptance_extra: &[],
+                pii_probes: &[PII_PROBE_USER],
+            },
         );
     })
     .await;
@@ -583,11 +598,13 @@ async fn twitch_resub_message_stamps_delivery_and_correlates_dock() {
                 alert,
                 dock,
                 log_buf,
-                "channel.subscription.message",
-                "resub",
-                "resub",
-                &[],
-                &[PII_PROBE_USER, PII_PROBE_MSG],
+                LiveEventsubStampingCase {
+                    sub_type: "channel.subscription.message",
+                    event_type: "resub",
+                    dock_event_type: "resub",
+                    acceptance_extra: &[("tier_class", "1"), ("is_gift", "false")],
+                    pii_probes: &[PII_PROBE_USER, PII_PROBE_MSG],
+                },
             );
         },
     )
@@ -622,11 +639,13 @@ async fn twitch_subscription_gift_stamps_delivery_and_correlates_dock() {
                 alert,
                 dock,
                 log_buf,
-                "channel.subscription.gift",
-                "gift",
-                "gift",
-                &[],
-                &[PII_PROBE_USER, PII_PROBE_RECIPIENT],
+                LiveEventsubStampingCase {
+                    sub_type: "channel.subscription.gift",
+                    event_type: "gift",
+                    dock_event_type: "gift",
+                    acceptance_extra: &[("tier_class", "1"), ("is_gift", "true")],
+                    pii_probes: &[PII_PROBE_USER, PII_PROBE_RECIPIENT],
+                },
             );
         },
     )
@@ -652,11 +671,13 @@ async fn twitch_raid_stamps_delivery_and_correlates_dock() {
             alert,
             dock,
             log_buf,
-            "channel.raid",
-            "raid",
-            "raid",
-            &[],
-            &[PII_PROBE_USER],
+            LiveEventsubStampingCase {
+                sub_type: "channel.raid",
+                event_type: "raid",
+                dock_event_type: "raid",
+                acceptance_extra: &[],
+                pii_probes: &[PII_PROBE_USER],
+            },
         );
     })
     .await;
