@@ -4369,7 +4369,7 @@ async fn handle_eventsub_notification(
                 dock,
                 EventsubAcceptanceMeta::Subscription {
                     tier_class,
-                    is_gift: false,
+                    is_gift: true,
                 },
             )
             .await;
