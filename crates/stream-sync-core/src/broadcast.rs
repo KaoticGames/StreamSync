@@ -477,6 +477,7 @@ mod tests {
     use std::future::pending;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::{mpsc, oneshot, Barrier};
+    use tracing::instrument::WithSubscriber;
 
     enum MockBehavior {
         Healthy {
@@ -995,50 +996,127 @@ mod tests {
         String::from_utf8_lossy(&buf.lock().unwrap()).into_owned()
     }
 
-    fn install_fanout_log_capture() -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+    /// Per-test scoped subscriber (no global `try_init`). Telemetry tests must use
+    /// `#[tokio::test(flavor = "current_thread")]` so spawned work stays on this thread.
+    struct FanoutLogCaptureGuard {
+        buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+        _subscriber_guard: tracing::subscriber::DefaultGuard,
+    }
+
+    fn begin_fanout_log_capture() -> FanoutLogCaptureGuard {
         let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = FanoutLogCapture(buf.clone());
-        let _ = tracing_subscriber::fmt()
+        let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .without_time()
             .with_max_level(tracing::Level::INFO)
             .with_writer(writer)
-            .try_init();
-        buf
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        FanoutLogCaptureGuard {
+            buf,
+            _subscriber_guard: guard,
+        }
     }
 
-    fn assert_fanout_summary_line(
+    fn parse_telemetry_line_fields(line: &str) -> std::collections::HashMap<String, String> {
+        let mut fields = std::collections::HashMap::new();
+        let mut i = 0usize;
+        let bytes = line.as_bytes();
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let key_start = i;
+            while i < bytes.len() && bytes[i] != b'=' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let key = &line[key_start..i];
+            i += 1;
+            let value = if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    i += 1;
+                }
+                let v = line[val_start..i].to_string();
+                if i < bytes.len() {
+                    i += 1;
+                }
+                v
+            } else {
+                let val_start = i;
+                while i < bytes.len() && bytes[i] != b' ' {
+                    i += 1;
+                }
+                line[val_start..i].to_string()
+            };
+            fields.insert(key.to_string(), value);
+        }
+        fields
+    }
+
+    fn assert_exactly_one_telemetry_line(
         log: &str,
+        required: &[(&str, &str)],
+        context: &str,
+    ) -> std::collections::HashMap<String, String> {
+        let mut matches: Vec<_> = log
+            .lines()
+            .filter(|line| {
+                let fields = parse_telemetry_line_fields(line);
+                required
+                    .iter()
+                    .all(|(key, want)| fields.get(*key).map(String::as_str) == Some(*want))
+            })
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "{context}: expected exactly one structured telemetry line with {:?}; found {} in:\n{log}",
+            required,
+            matches.len()
+        );
+        parse_telemetry_line_fields(matches.pop().expect("one line"))
+    }
+
+    fn assert_fanout_bucket_line(
+        log: &str,
+        delivery_id: &str,
         profile_id: &str,
         audience: &str,
         delivered: u32,
         failed: u32,
     ) {
-        assert!(
-            log.contains("delivery_id=") && log.contains("source=") && log.contains("event_type="),
-            "expected structured fanout summary; got:\n{log}"
-        );
-        assert!(
-            log.contains(&format!("profile_id={profile_id}")),
-            "missing profile bucket {profile_id} in:\n{log}"
-        );
-        assert!(
-            log.contains(&format!("audience={audience}")),
-            "missing audience {audience} in:\n{log}"
-        );
-        assert!(
-            log.contains(&format!("delivered={delivered}")),
-            "delivered={delivered} not found in:\n{log}"
-        );
-        assert!(
-            log.contains(&format!("failed_or_timeout={failed}")),
-            "failed_or_timeout={failed} not found in:\n{log}"
+        let delivered_s = delivered.to_string();
+        let failed_s = failed.to_string();
+        let required = [
+            ("delivery_id", delivery_id),
+            ("profile_id", profile_id),
+            ("audience", audience),
+            ("delivered", delivered_s.as_str()),
+            ("failed_or_timeout", failed_s.as_str()),
+            ("source", "live-twitch-eventsub"),
+            ("event_type", "sub"),
+        ];
+        assert_exactly_one_telemetry_line(
+            log,
+            &required,
+            &format!("fanout bucket profile_id={profile_id:?} audience={audience}"),
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn fanout_telemetry_mixed_audiences_h_h2_counts_and_slow_prune() {
-        let log_buf = install_fanout_log_capture();
+        let capture = begin_fanout_log_capture();
+        let log_buf = capture.buf.clone();
+        let _capture = capture;
         let hub = FeedHub::new();
         let profile = "H&H2";
         let entered = Arc::new(Barrier::new(2));
@@ -1077,7 +1155,9 @@ mod tests {
             "eventType": "sub",
         });
         let hub_for_task = hub.clone();
-        let broadcast = tokio::spawn(async move { hub_for_task.broadcast_all(&event).await });
+        let broadcast = tokio::spawn(
+            async move { hub_for_task.broadcast_all(&event).await }.with_current_subscriber(),
+        );
         entered.wait().await;
         let _ = recv_message_soon(&mut healthy_overlay_rx).await;
         let _ = recv_message_soon(&mut healthy_dock_rx).await;
@@ -1088,13 +1168,29 @@ mod tests {
         assert_eq!(hub.client_count(profile).await, 2);
 
         let log = fanout_telemetry_log_string(&log_buf);
-        assert_fanout_summary_line(&log, profile, "public-overlay", 1, 1);
-        assert_fanout_summary_line(&log, profile, "readonly-dock", 1, 0);
+        assert_fanout_bucket_line(
+            &log,
+            "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee",
+            profile,
+            "public-overlay",
+            1,
+            1,
+        );
+        assert_fanout_bucket_line(
+            &log,
+            "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee",
+            profile,
+            "readonly-dock",
+            1,
+            0,
+        );
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn fanout_telemetry_zero_public_overlay_recipients_explicit() {
-        let log_buf = install_fanout_log_capture();
+        let capture = begin_fanout_log_capture();
+        let log_buf = capture.buf.clone();
+        let _capture = capture;
         let hub = FeedHub::new();
         let profile = "H&H2";
         let (dock_only, mut dock_rx) = MockSender::healthy();
@@ -1117,11 +1213,21 @@ mod tests {
         let _ = recv_message_soon(&mut dock_rx).await;
 
         let log = fanout_telemetry_log_string(&log_buf);
-        assert!(
-            log.contains("public-overlay")
-                && (log.contains("delivered=0") || log.contains("total_overlay_recipients=0")),
-            "zero public-overlay recipients must be explicit; got:\n{log}"
+        assert_fanout_bucket_line(
+            &log,
+            "bbbbbbbb-bbbb-4ccc-dddd-eeeeeeeeeeee",
+            profile,
+            "public-overlay",
+            0,
+            0,
         );
-        assert_fanout_summary_line(&log, profile, "readonly-dock", 1, 0);
+        assert_fanout_bucket_line(
+            &log,
+            "bbbbbbbb-bbbb-4ccc-dddd-eeeeeeeeeeee",
+            profile,
+            "readonly-dock",
+            1,
+            0,
+        );
     }
 }

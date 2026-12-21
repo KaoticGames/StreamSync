@@ -9,6 +9,7 @@ use std::time::Duration;
 use stream_sync_core::{KickTokenFile, OverlayConfig, OverlayServer, CONTROL_TOKEN_HEADER};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
+use tracing::instrument::WithSubscriber;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 static TEST_SETUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -53,9 +54,12 @@ async fn spawn_test_server_mode(
         .build_app()
         .await
         .expect("build_app");
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, router).await.ok();
-    });
+    let handle = tokio::spawn(
+        async move {
+            axum::serve(listener, router).await.ok();
+        }
+        .with_current_subscriber(),
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
     (port, state, handle)
 }
@@ -480,16 +484,91 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for StudioLogCapture {
     }
 }
 
-fn install_studio_log_capture() -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+/// Per-test scoped subscriber (no global `try_init`). Studio telemetry test uses
+/// `#[tokio::test(flavor = "current_thread")]` so spawned server tasks stay on this thread.
+struct StudioLogCaptureGuard {
+    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    _subscriber_guard: tracing::subscriber::DefaultGuard,
+}
+
+fn begin_studio_log_capture() -> StudioLogCaptureGuard {
     let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let writer = StudioLogCapture(buf.clone());
-    let _ = tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .without_time()
         .with_max_level(tracing::Level::INFO)
         .with_writer(writer)
-        .try_init();
-    buf
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    StudioLogCaptureGuard {
+        buf,
+        _subscriber_guard: guard,
+    }
+}
+
+fn parse_studio_telemetry_line_fields(
+    line: &str,
+) -> std::collections::HashMap<String, String> {
+    let mut fields = std::collections::HashMap::new();
+    let mut i = 0usize;
+    let bytes = line.as_bytes();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = &line[key_start..i];
+        i += 1;
+        let value = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let v = line[val_start..i].to_string();
+            if i < bytes.len() {
+                i += 1;
+            }
+            v
+        } else {
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b' ' {
+                i += 1;
+            }
+            line[val_start..i].to_string()
+        };
+        fields.insert(key.to_string(), value);
+    }
+    fields
+}
+
+fn assert_exactly_one_studio_telemetry_line(log: &str, required: &[(&str, &str)], context: &str) {
+    let matches: Vec<_> = log
+        .lines()
+        .filter(|line| {
+            let fields = parse_studio_telemetry_line_fields(line);
+            required
+                .iter()
+                .all(|(key, want)| fields.get(*key).map(String::as_str) == Some(*want))
+        })
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "{context}: expected exactly one telemetry line with {:?}; found {} in:\n{log}",
+        required,
+        matches.len()
+    );
 }
 
 async fn recv_alert_or_none(
@@ -501,9 +580,11 @@ async fn recv_alert_or_none(
     recv_json_of_type(ws, timeout_ms, "event-alert").await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn studio_live_test_alert_profile_scoped_with_source_and_fanout_mode() {
-    let log_buf = install_studio_log_capture();
+    let capture = begin_studio_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
     let (port, state, handle) = spawn_test_server_mode(false).await;
     seed_twitch_connected(&state).await;
 
@@ -537,6 +618,12 @@ async fn studio_live_test_alert_profile_scoped_with_source_and_fanout_mode() {
         Some("studio-test-alert")
     );
     assert_eq!(alert.get("eventType").and_then(|v| v.as_str()), Some("sub"));
+    let delivery_id = alert.get("deliveryId").and_then(|v| v.as_str());
+    assert!(
+        delivery_id.is_some(),
+        "profile-scoped studio event-alert must include deliveryId for telemetry correlation"
+    );
+    let delivery_id = delivery_id.unwrap();
 
     assert!(
         recv_alert_or_none(&mut overlay_other, 400).await.is_none(),
@@ -549,10 +636,16 @@ async fn studio_live_test_alert_profile_scoped_with_source_and_fanout_mode() {
     assert_eq!(dock_ev.get("eventType").and_then(|v| v.as_str()), Some("sub"));
 
     let captured = String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
-    assert!(
-        captured.contains("source=studio-test-alert")
-            && captured.contains("fanout_mode=single_profile"),
-        "studio test path must log source and fanout mode; got:\n{captured}"
+    assert_exactly_one_studio_telemetry_line(
+        &captured,
+        &[
+            ("delivery_id", delivery_id),
+            ("source", "studio-test-alert"),
+            ("fanout_mode", "single_profile"),
+            ("profile_id", profile),
+            ("event_type", "sub"),
+        ],
+        "studio test-alert fanout telemetry",
     );
 
     handle.abort();

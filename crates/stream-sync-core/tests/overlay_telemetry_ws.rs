@@ -3,6 +3,7 @@
 use axum::http::header;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,7 @@ use std::time::Duration;
 use stream_sync_core::{OverlayConfig, OverlayServer};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
+use tracing::instrument::WithSubscriber;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 static TEST_SETUP_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -55,20 +57,108 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureLog {
     }
 }
 
-fn install_log_capture() -> Arc<Mutex<Vec<u8>>> {
+/// Per-test scoped subscriber (no global `try_init`). These tests use
+/// `#[tokio::test(flavor = "current_thread")]` so spawned server tasks stay on this thread.
+struct LogCaptureGuard {
+    buf: Arc<Mutex<Vec<u8>>>,
+    _subscriber_guard: tracing::subscriber::DefaultGuard,
+}
+
+fn begin_log_capture() -> LogCaptureGuard {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let writer = CaptureLog(buf.clone());
-    let _ = tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .without_time()
         .with_max_level(tracing::Level::INFO)
         .with_writer(writer)
-        .try_init();
-    buf
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    LogCaptureGuard {
+        buf,
+        _subscriber_guard: guard,
+    }
 }
 
 fn logs(buf: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&buf.lock().unwrap()).into_owned()
+}
+
+fn parse_telemetry_line_fields(line: &str) -> HashMap<String, String> {
+    let mut fields = HashMap::new();
+    let mut i = 0usize;
+    let bytes = line.as_bytes();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = &line[key_start..i];
+        i += 1;
+        let value = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let v = line[val_start..i].to_string();
+            if i < bytes.len() {
+                i += 1;
+            }
+            v
+        } else {
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b' ' {
+                i += 1;
+            }
+            line[val_start..i].to_string()
+        };
+        fields.insert(key.to_string(), value);
+    }
+    fields
+}
+
+fn assert_exactly_one_telemetry_line(
+    log: &str,
+    required: &[(&str, &str)],
+    context: &str,
+) {
+    let matches: Vec<_> = log
+        .lines()
+        .filter(|line| {
+            let fields = parse_telemetry_line_fields(line);
+            required
+                .iter()
+                .all(|(key, want)| fields.get(*key).map(String::as_str) == Some(*want))
+        })
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "{context}: expected exactly one telemetry line with {:?}; found {} in:\n{log}",
+        required,
+        matches.len()
+    );
+}
+
+fn count_telemetry_lines_matching(log: &str, required: &[(&str, &str)]) -> usize {
+    log.lines()
+        .filter(|line| {
+            let fields = parse_telemetry_line_fields(line);
+            required
+                .iter()
+                .all(|(key, want)| fields.get(*key).map(String::as_str) == Some(*want))
+        })
+        .count()
 }
 
 async fn spawn_server() -> (
@@ -91,9 +181,12 @@ async fn spawn_server() -> (
         .build_app()
         .await
         .expect("build");
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, router).await.ok();
-    });
+    let handle = tokio::spawn(
+        async move {
+            axum::serve(listener, router).await.ok();
+        }
+        .with_current_subscriber(),
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
     (port, handle)
 }
@@ -135,9 +228,11 @@ async fn drain_bootstrap(
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn valid_overlay_telemetry_logged_with_registry_profile() {
-    let log_buf = install_log_capture();
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
     let (port, handle) = spawn_server().await;
     let profile = "H&H2";
     let mut ws = connect_feed_public(port, profile).await;
@@ -157,25 +252,31 @@ async fn valid_overlay_telemetry_logged_with_registry_profile() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let captured = logs(&log_buf);
-    assert!(
-        captured.contains("phase=ws_received") && captured.contains(DELIVERY_ID),
-        "expected accepted ack log line; got:\n{captured}"
-    );
-    assert!(
-        captured.contains("profile_id=H&H2") || captured.contains("profile_id=H&amp;H2"),
-        "profile must come from connection registry; got:\n{captured}"
+    assert_exactly_one_telemetry_line(
+        &captured,
+        &[
+            ("phase", "ws_received"),
+            ("delivery_id", DELIVERY_ID),
+            ("profile_id", "H&H2"),
+        ],
+        "accepted overlay-telemetry ws_received",
     );
     assert!(
         !captured.contains("evil-other"),
-        "client-supplied profile must be ignored"
+        "client-supplied profile must be ignored after positive telemetry; got:\n{captured}"
     );
-    assert!(!captured.contains("client-forged"));
+    assert!(
+        !captured.contains("client-forged"),
+        "client-supplied source must not appear after positive telemetry; got:\n{captured}"
+    );
     handle.abort();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn invalid_overlay_telemetry_schema_single_reject_line() {
-    let log_buf = install_log_capture();
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
     let (port, handle) = spawn_server().await;
     let mut ws = connect_feed_public(port, "default").await;
     drain_bootstrap(&mut ws).await;
@@ -193,20 +294,23 @@ async fn invalid_overlay_telemetry_schema_single_reject_line() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let captured = logs(&log_buf);
-    assert!(
-        captured.contains("phase=reject") && captured.contains("code=schema"),
-        "expected bounded schema reject; got:\n{captured}"
+    assert_exactly_one_telemetry_line(
+        &captured,
+        &[("phase", "reject"), ("code", "schema")],
+        "schema reject for invalid overlay-telemetry phase",
     );
     assert!(
         !captured.contains("not_a_real_phase"),
-        "reject line must not echo client phase"
+        "reject line must not echo client phase after positive reject telemetry; got:\n{captured}"
     );
     handle.abort();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn overlay_telemetry_dedupes_delivery_phase_per_connection() {
-    let log_buf = install_log_capture();
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
     let (port, handle) = spawn_server().await;
     let mut ws = connect_feed_public(port, "default").await;
     drain_bootstrap(&mut ws).await;
@@ -223,17 +327,25 @@ async fn overlay_telemetry_dedupes_delivery_phase_per_connection() {
     tokio::time::sleep(Duration::from_millis(250)).await;
 
     let captured = logs(&log_buf);
-    let accepted = captured.matches("phase=enqueued").count();
+    let accepted = count_telemetry_lines_matching(
+        &captured,
+        &[
+            ("phase", "enqueued"),
+            ("delivery_id", DELIVERY_ID),
+        ],
+    );
     assert_eq!(
         accepted, 1,
-        "duplicate (deliveryId, phase) must dedupe; log:\n{captured}"
+        "duplicate (deliveryId, phase) must dedupe to one line; log:\n{captured}"
     );
     handle.abort();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn overlay_telemetry_rate_cap_enforced_per_connection() {
-    let log_buf = install_log_capture();
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
     let (port, handle) = spawn_server().await;
     let mut ws = connect_feed_public(port, "cap-test").await;
     drain_bootstrap(&mut ws).await;
@@ -253,14 +365,23 @@ async fn overlay_telemetry_rate_cap_enforced_per_connection() {
     tokio::time::sleep(Duration::from_millis(400)).await;
 
     let captured = logs(&log_buf);
+    let sample_id = "00000000-bbbb-4ccc-dddd-eeeeeeeeeeee";
+    assert_exactly_one_telemetry_line(
+        &captured,
+        &[
+            ("phase", "ws_received"),
+            ("delivery_id", sample_id),
+        ],
+        "at least one accepted ws_received before rate-limit assertion",
+    );
     assert!(
         captured.contains("rate_limit") || captured.contains("rate_limit_exceeded"),
         "expected rate-limit diagnostic after 121 acks/min; got:\n{captured}"
     );
-    let accepted = captured.matches("phase=ws_received").count();
+    let accepted = count_telemetry_lines_matching(&captured, &[("phase", "ws_received")]);
     assert!(
         accepted <= 120,
-        "at most 120 ws_received acks accepted per minute; saw {accepted}"
+        "at most 120 ws_received acks accepted per minute; saw {accepted} in:\n{captured}"
     );
     handle.abort();
 }

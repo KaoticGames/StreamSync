@@ -2,9 +2,16 @@
 
 const { describe, it } = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
 const path = require("node:path");
 
-require(path.join(__dirname, "..", "events-overlay-telemetry.js"));
+// Same repo-root path GREEN will serve to the overlay (see overlay-server/events-overlay.html).
+const HELPER_PATH = path.join(__dirname, "..", "events-overlay-telemetry.js");
+assert.ok(
+  fs.existsSync(HELPER_PATH),
+  `overlay telemetry helper must exist at ${HELPER_PATH}`
+);
+require(HELPER_PATH);
 
 const telemetry = globalThis.StreamSyncOverlayTelemetry;
 assert.ok(telemetry, "StreamSyncOverlayTelemetry must load onto globalThis");
@@ -24,6 +31,10 @@ const ALLOWED_PHASES = new Set([
   "render_completed",
   "render_failed",
 ]);
+
+function assertProducedTelemetry(sent, context) {
+  assert.ok(sent.length >= 1, `${context}: expected at least one telemetry message`);
+}
 
 function wireReporter() {
   const sent = [];
@@ -99,6 +110,7 @@ describe("StreamSyncOverlayTelemetry createReporter", () => {
       phase: "ws_received",
       reason: null,
     });
+    assertProducedTelemetry(sent, "ws_received send path");
     assert.equal(Object.keys(sent[0]).includes("variables"), false);
   });
 
@@ -113,6 +125,7 @@ describe("StreamSyncOverlayTelemetry createReporter", () => {
       exists: false,
       reason: null,
     });
+    assertProducedTelemetry(sent, "config_loaded send path");
     for (const key of Object.keys(sent[0])) {
       assert.notEqual(key, "config");
       assert.notEqual(key, "variables");
@@ -153,9 +166,11 @@ describe("StreamSyncOverlayTelemetry createReporter", () => {
       ALLOWED_PHASES.size,
       "each allowlisted phase must produce one telemetry send"
     );
+    assertProducedTelemetry(sent, "allowlisted phases send path");
     for (const msg of sent) {
       assert.equal(msg.type, "overlay-telemetry");
       assert.ok(ALLOWED_PHASES.has(msg.phase));
+      assert.equal(Object.prototype.hasOwnProperty.call(msg, "variables"), false);
     }
   });
 });

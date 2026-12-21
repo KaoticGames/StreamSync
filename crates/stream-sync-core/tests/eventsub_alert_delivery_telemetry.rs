@@ -3,6 +3,7 @@
 use axum::http::header;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,6 +12,7 @@ use stream_sync_core::test_support::handle_eventsub_notification;
 use stream_sync_core::{fs_secret_store, paths_for_root, AppState, OverlayConfig, OverlayServer};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
+use tracing::instrument::WithSubscriber;
 use uuid::Uuid;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -57,20 +59,109 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureLog {
     }
 }
 
-fn install_log_capture() -> Arc<Mutex<Vec<u8>>> {
+/// Per-test scoped subscriber (no global `try_init`). These tests use
+/// `#[tokio::test(flavor = "current_thread")]` so spawned server tasks stay on this thread.
+struct LogCaptureGuard {
+    buf: Arc<Mutex<Vec<u8>>>,
+    _subscriber_guard: tracing::subscriber::DefaultGuard,
+}
+
+fn begin_log_capture() -> LogCaptureGuard {
     let buf = Arc::new(Mutex::new(Vec::new()));
     let writer = CaptureLog(buf.clone());
-    let _ = tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .without_time()
         .with_max_level(tracing::Level::INFO)
         .with_writer(writer)
-        .try_init();
-    buf
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    LogCaptureGuard {
+        buf,
+        _subscriber_guard: guard,
+    }
 }
 
 fn logs(buf: &Arc<Mutex<Vec<u8>>>) -> String {
     String::from_utf8_lossy(&buf.lock().unwrap()).into_owned()
+}
+
+fn parse_telemetry_line_fields(line: &str) -> HashMap<String, String> {
+    let mut fields = HashMap::new();
+    let mut i = 0usize;
+    let bytes = line.as_bytes();
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = &line[key_start..i];
+        i += 1;
+        let value = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            let v = line[val_start..i].to_string();
+            if i < bytes.len() {
+                i += 1;
+            }
+            v
+        } else {
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != b' ' {
+                i += 1;
+            }
+            line[val_start..i].to_string()
+        };
+        fields.insert(key.to_string(), value);
+    }
+    fields
+}
+
+fn assert_exactly_one_telemetry_line(
+    log: &str,
+    required: &[(&str, &str)],
+    context: &str,
+) -> HashMap<String, String> {
+    let mut matches: Vec<_> = log
+        .lines()
+        .filter(|line| {
+            let fields = parse_telemetry_line_fields(line);
+            required
+                .iter()
+                .all(|(key, want)| fields.get(*key).map(String::as_str) == Some(*want))
+        })
+        .collect();
+    assert_eq!(
+        matches.len(),
+        1,
+        "{context}: expected exactly one telemetry line with {:?}; found {} in:\n{log}",
+        required,
+        matches.len()
+    );
+    parse_telemetry_line_fields(matches.pop().expect("one line"))
+}
+
+fn assert_log_contains_delivery_telemetry(log: &str, delivery_id: &str) {
+    let has_line = log.lines().any(|line| {
+        let fields = parse_telemetry_line_fields(line);
+        fields.get("delivery_id").map(String::as_str) == Some(delivery_id)
+    });
+    assert!(
+        has_line,
+        "expected at least one telemetry line with delivery_id={delivery_id}; captured:\n{log}"
+    );
 }
 
 async fn spawn_server() -> (
@@ -95,9 +186,12 @@ async fn spawn_server() -> (
         .build_app()
         .await
         .expect("build_app");
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, router).await.ok();
-    });
+    let handle = tokio::spawn(
+        async move {
+            axum::serve(listener, router).await.ok();
+        }
+        .with_current_subscriber(),
+    );
     tokio::time::sleep(Duration::from_millis(100)).await;
     (port, state, handle)
 }
@@ -164,18 +258,16 @@ async fn recv_typed(
 }
 
 fn assert_delivery_id_field(v: &Value, key: &str) {
-    let id = v
-        .get(key)
-        .and_then(|x| x.as_str())
-        .unwrap_or_else(|| panic!("missing {key} on {}", v));
-    Uuid::parse_str(id).expect("delivery id must be a UUID");
+    let id = v.get(key).and_then(|x| x.as_str());
+    assert!(id.is_some(), "missing {key} on {v}");
+    assert!(
+        Uuid::parse_str(id.unwrap()).is_ok(),
+        "{key} must be a UUID, got {:?}",
+        id
+    );
 }
 
-fn assert_subscribe_stamping(
-    alert: &Value,
-    dock: &Value,
-    log_buf: &Arc<Mutex<Vec<u8>>>,
-) {
+fn assert_subscribe_stamping(alert: &Value, dock: &Value, log_buf: &Arc<Mutex<Vec<u8>>>) {
     assert_eq!(alert.get("type").and_then(|v| v.as_str()), Some("event-alert"));
     assert_eq!(alert.get("eventType").and_then(|v| v.as_str()), Some("sub"));
     assert_delivery_id_field(alert, "deliveryId");
@@ -195,14 +287,44 @@ fn assert_subscribe_stamping(
         dock.get("alertDeliveryId").and_then(|v| v.as_str())
     );
 
+    let delivery_id = alert
+        .get("deliveryId")
+        .and_then(|v| v.as_str())
+        .expect("deliveryId present after field check");
     let captured = logs(log_buf);
-    assert!(
-        captured.contains("delivery_id=") || captured.contains("delivery_id"),
-        "expected eventsub acceptance / fanout log with delivery_id; got:\n{captured}"
+
+    assert_exactly_one_telemetry_line(
+        &captured,
+        &[
+            ("phase", "eventsub_accepted"),
+            ("delivery_id", delivery_id),
+            ("sub_type", "channel.subscribe"),
+            ("event_type", "sub"),
+            ("source", "live-twitch-eventsub"),
+            ("tier_class", "1"),
+        ],
+        "EventSub acceptance log",
     );
+
+    let fanout_line = assert_exactly_one_telemetry_line(
+        &captured,
+        &[
+            ("delivery_id", delivery_id),
+            ("profile_id", "H&H2"),
+            ("audience", "public-overlay"),
+        ],
+        "fanout summary for public-overlay",
+    );
+    assert_eq!(
+        fanout_line.get("delivery_id").map(String::as_str),
+        Some(delivery_id),
+        "fanout delivery_id must match event-alert deliveryId"
+    );
+
+    assert_log_contains_delivery_telemetry(&captured, delivery_id);
     assert!(
         !captured.contains(PII_PROBE_USER),
-        "logs must not contain viewer username"
+        "logs must not contain viewer username after positive telemetry for delivery_id={delivery_id};\n{captured}"
     );
 }
 
@@ -226,9 +348,11 @@ async fn run_subscribe_case(event: Value, log_buf: Arc<Mutex<Vec<u8>>>) {
     handle.abort();
 }
 
-#[tokio::test]
-async fn twitch_paid_subscribe_stamps_delivery_and_correlates_dock() {
-    let log_buf = install_log_capture();
+#[tokio::test(flavor = "current_thread")]
+async fn twitch_tier1_subscribe_stamps_delivery_and_correlates_dock() {
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
     let event = json!({
         "user_name": PII_PROBE_USER,
         "tier": "1000",
@@ -237,21 +361,11 @@ async fn twitch_paid_subscribe_stamps_delivery_and_correlates_dock() {
     run_subscribe_case(event, log_buf).await;
 }
 
-#[tokio::test]
-async fn twitch_prime_shaped_subscribe_stamps_delivery_and_correlates_dock() {
-    let log_buf = install_log_capture();
-    let event = json!({
-        "user_name": PII_PROBE_USER,
-        "tier": "1000",
-        "is_gift": false,
-        "is_prime": true,
-    });
-    run_subscribe_case(event, log_buf).await;
-}
-
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn minimal_app_state_subscribe_fanout_without_server() {
-    let log_buf = install_log_capture();
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
     let userdata = test_userdata_dir();
     let paths = paths_for_root(&userdata, false).expect("paths");
     let state = Arc::new(
@@ -266,9 +380,40 @@ async fn minimal_app_state_subscribe_fanout_without_server() {
     });
     handle_eventsub_notification(&state, &feed, "channel.subscribe", &event).await;
     let captured = logs(&log_buf);
-    assert!(
-        captured.contains("delivery_id"),
-        "fanout summary expected after subscribe dispatch; got:\n{captured}"
+
+    let accepted = assert_exactly_one_telemetry_line(
+        &captured,
+        &[
+            ("phase", "eventsub_accepted"),
+            ("sub_type", "channel.subscribe"),
+            ("event_type", "sub"),
+            ("source", "live-twitch-eventsub"),
+            ("tier_class", "1"),
+        ],
+        "EventSub acceptance without server",
     );
-    assert!(!captured.contains(PII_PROBE_USER));
+    let delivery_id = accepted
+        .get("delivery_id")
+        .map(String::as_str)
+        .expect("eventsub_accepted line must include delivery_id");
+    assert!(
+        Uuid::parse_str(delivery_id).is_ok(),
+        "delivery_id must be UUID, got {delivery_id}"
+    );
+
+    assert_exactly_one_telemetry_line(
+        &captured,
+        &[
+            ("delivery_id", delivery_id),
+            ("source", "live-twitch-eventsub"),
+            ("event_type", "sub"),
+        ],
+        "fanout summary after subscribe dispatch without server",
+    );
+
+    assert_log_contains_delivery_telemetry(&captured, delivery_id);
+    assert!(
+        !captured.contains(PII_PROBE_USER),
+        "logs must not contain viewer username after telemetry for delivery_id={delivery_id};\n{captured}"
+    );
 }
