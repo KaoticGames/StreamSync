@@ -385,3 +385,91 @@ async fn overlay_telemetry_rate_cap_enforced_per_connection() {
     );
     handle.abort();
 }
+
+const UNREACHABLE_REASONS: &[&str] = &[
+    "missing_delivery_id",
+    "ws_parse_error",
+    "font_load_timeout",
+];
+
+async fn send_reason_ack(port: u16, reason: &str) {
+    let mut ws = connect_feed_public(port, "default").await;
+    drain_bootstrap(&mut ws).await;
+    ws.send(Message::Text(
+        json!({
+            "type": "overlay-telemetry",
+            "deliveryId": DELIVERY_ID,
+            "phase": "render_failed",
+            "reason": reason,
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("send");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+fn assert_no_accepted_render_failed(log: &str, delivery_id: &str) {
+    let accepted = count_telemetry_lines_matching(
+        log,
+        &[
+            ("phase", "render_failed"),
+            ("delivery_id", delivery_id),
+        ],
+    );
+    assert_eq!(
+        accepted, 0,
+        "unreachable reason must not produce accepted render_failed; saw {accepted} in:\n{log}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlay_telemetry_rejects_unreachable_reason_missing_delivery_id() {
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
+    let (port, handle) = spawn_server().await;
+    send_reason_ack(port, UNREACHABLE_REASONS[0]).await;
+    let captured = logs(&log_buf);
+    assert_exactly_one_telemetry_line(
+        &captured,
+        &[("phase", "reject"), ("code", "schema")],
+        "schema reject for missing_delivery_id reason",
+    );
+    assert_no_accepted_render_failed(&captured, DELIVERY_ID);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlay_telemetry_rejects_unreachable_reason_ws_parse_error() {
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
+    let (port, handle) = spawn_server().await;
+    send_reason_ack(port, UNREACHABLE_REASONS[1]).await;
+    let captured = logs(&log_buf);
+    assert_exactly_one_telemetry_line(
+        &captured,
+        &[("phase", "reject"), ("code", "schema")],
+        "schema reject for ws_parse_error reason",
+    );
+    assert_no_accepted_render_failed(&captured, DELIVERY_ID);
+    handle.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overlay_telemetry_rejects_unreachable_reason_font_load_timeout() {
+    let capture = begin_log_capture();
+    let log_buf = capture.buf.clone();
+    let _capture = capture;
+    let (port, handle) = spawn_server().await;
+    send_reason_ack(port, UNREACHABLE_REASONS[2]).await;
+    let captured = logs(&log_buf);
+    assert_exactly_one_telemetry_line(
+        &captured,
+        &[("phase", "reject"), ("code", "schema")],
+        "schema reject for font_load_timeout reason",
+    );
+    assert_no_accepted_render_failed(&captured, DELIVERY_ID);
+    handle.abort();
+}

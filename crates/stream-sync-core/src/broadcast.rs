@@ -1275,3 +1275,327 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod snapshot_observed_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::future::pending;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use futures_util::future::BoxFuture;
+    use tokio::sync::mpsc;
+    use tracing::instrument::WithSubscriber;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ObservedEvent {
+        BeforeSend(usize),
+        SendAttempt(usize),
+    }
+
+    enum MockBehavior {
+        Healthy {
+            delivered: mpsc::UnboundedSender<String>,
+        },
+        HangNeverComplete,
+    }
+
+    struct MockSender {
+        behavior: MockBehavior,
+        index: usize,
+        log: Arc<Mutex<Vec<ObservedEvent>>>,
+        send_attempts: AtomicUsize,
+    }
+
+    impl MockSender {
+        fn healthy(index: usize, log: Arc<Mutex<Vec<ObservedEvent>>>) -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
+            let (tx, rx) = mpsc::unbounded_channel();
+            (
+                Arc::new(Self {
+                    behavior: MockBehavior::Healthy { delivered: tx },
+                    index,
+                    log: log.clone(),
+                    send_attempts: AtomicUsize::new(0),
+                }),
+                rx,
+            )
+        }
+
+        fn hanging(index: usize, log: Arc<Mutex<Vec<ObservedEvent>>>) -> Arc<Self> {
+            Arc::new(Self {
+                behavior: MockBehavior::HangNeverComplete,
+                index,
+                log,
+                send_attempts: AtomicUsize::new(0),
+            })
+        }
+
+        fn received_count(&self) -> usize {
+            self.send_attempts.load(Ordering::SeqCst)
+        }
+    }
+
+    impl FanoutSender for MockSender {
+        fn send_text(&self, payload: String) -> BoxFuture<'_, Result<(), ()>> {
+            self.send_attempts.fetch_add(1, Ordering::SeqCst);
+            self.log
+                .lock()
+                .unwrap()
+                .push(ObservedEvent::SendAttempt(self.index));
+            match &self.behavior {
+                MockBehavior::Healthy { delivered } => {
+                    let delivered = delivered.clone();
+                    Box::pin(async move { delivered.send(payload).map_err(|_| ()) })
+                }
+                MockBehavior::HangNeverComplete => Box::pin(async move {
+                    pending::<Result<(), ()>>().await
+                }),
+            }
+        }
+
+        fn send_close(&self) -> BoxFuture<'_, Result<(), ()>> {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn matches_ws_sender(&self, _target: &Arc<RwLock<WsSender>>) -> bool {
+            false
+        }
+    }
+
+    async fn register_mock(
+        hub: &FeedHub,
+        profile_id: &str,
+        audience: FeedAudience,
+        sender: Arc<MockSender>,
+    ) {
+        let mut map = hub.inner.write().await;
+        map.entry(profile_id.to_string())
+            .or_default()
+            .push(FeedClient {
+                sender: sender as Arc<dyn FanoutSender>,
+                audience,
+                private_auth: None,
+            });
+    }
+
+    #[derive(Clone)]
+    struct FanoutLogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for FanoutLogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FanoutLogCapture {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn fanout_delivery_lines(log: &str) -> Vec<&str> {
+        log.lines()
+            .filter(|line| line.contains("delivery_id=") && line.contains("audience="))
+            .collect()
+    }
+
+    fn count_fanout_bucket_lines(log: &str) -> usize {
+        fanout_delivery_lines(log).len()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn zero_clients_before_send_reports_zero_without_fanout_lines() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer = FanoutLogCapture(buf.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(writer)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let hub = FeedHub::new();
+        let event = serde_json::json!({
+            "type": "event-alert",
+            "deliveryId": "aaaaaaaa-bbbb-4ccc-dddd-eeeeeeeeeeee",
+            "source": "live-twitch-eventsub",
+            "eventType": "sub",
+        });
+        hub.broadcast_all_observed(&event, |recipient_count| {
+            assert_eq!(recipient_count, 0);
+        })
+        .await;
+
+        let log = String::from_utf8_lossy(&buf.lock().unwrap());
+        assert_eq!(
+            count_fanout_bucket_lines(&log),
+            0,
+            "zero-client broadcast must not emit fanout bucket lines; log:\n{log}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn before_send_precedes_all_sender_payloads_via_ordered_log() {
+        let ordered = Arc::new(Mutex::new(Vec::<ObservedEvent>::new()));
+        let hub = FeedHub::new();
+        let profile = "H&H2";
+        let (overlay, mut overlay_rx) = MockSender::healthy(0, ordered.clone());
+        let (dock, mut dock_rx) = MockSender::healthy(1, ordered.clone());
+        let overlay_watch = overlay.clone();
+        let dock_watch = dock.clone();
+        register_mock(&hub, profile, FeedAudience::PublicOverlay, overlay).await;
+        register_mock(&hub, profile, FeedAudience::ReadOnlyDock, dock).await;
+
+        let event = serde_json::json!({
+            "type": "event-alert",
+            "deliveryId": "cccccccc-bbbb-4ccc-dddd-eeeeeeeeeeee",
+            "source": "live-twitch-eventsub",
+            "eventType": "sub",
+        });
+
+        let ordered_for_callback = ordered.clone();
+        let hub_for_task = hub.clone();
+        let broadcast = tokio::spawn(
+            async move {
+                hub_for_task
+                    .broadcast_all_observed(&event, move |recipient_count| {
+                        ordered_for_callback
+                            .lock()
+                            .unwrap()
+                            .push(ObservedEvent::BeforeSend(recipient_count));
+                        assert_eq!(recipient_count, 2);
+                        assert_eq!(overlay_watch.received_count(), 0);
+                        assert_eq!(dock_watch.received_count(), 0);
+                        assert!(
+                            hub_for_task.inner.try_write().is_ok(),
+                            "snapshot guard must be released before before_send callback"
+                        );
+                    })
+                    .await;
+            }
+            .with_current_subscriber(),
+        );
+
+        let _ = overlay_rx.recv().await;
+        let _ = dock_rx.recv().await;
+        broadcast.await.expect("broadcast task");
+
+        let log = ordered.lock().unwrap();
+        assert_eq!(log.first().copied(), Some(ObservedEvent::BeforeSend(2)));
+        assert!(
+            log.iter().filter(|e| matches!(e, ObservedEvent::BeforeSend(_))).count() == 1,
+            "before_send must run exactly once; log: {log:?}"
+        );
+        let first_send_idx = log
+            .iter()
+            .position(|e| matches!(e, ObservedEvent::SendAttempt(_)))
+            .expect("expected send attempts after before_send");
+        assert!(
+            first_send_idx > 0,
+            "before_send must precede sender payloads; log: {log:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn late_registered_client_excluded_from_fanout_bucket_counts() {
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer = FanoutLogCapture(buf.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(writer)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let ordered = Arc::new(Mutex::new(Vec::<ObservedEvent>::new()));
+        let hub = FeedHub::new();
+        let profile = "H&H2";
+        let (overlay, mut overlay_rx) = MockSender::healthy(0, ordered.clone());
+        register_mock(&hub, profile, FeedAudience::PublicOverlay, overlay).await;
+        let late = MockSender::hanging(1, ordered.clone());
+
+        let event = serde_json::json!({
+            "type": "event-alert",
+            "deliveryId": "dddddddd-bbbb-4ccc-dddd-eeeeeeeeeeee",
+            "source": "live-twitch-eventsub",
+            "eventType": "sub",
+        });
+
+        let hub_for_callback = hub.clone();
+        let late_for_callback = late.clone();
+        hub.broadcast_all_observed(&event, move |recipient_count| {
+            assert_eq!(recipient_count, 1);
+            if let Ok(mut map) = hub_for_callback.inner.try_write() {
+                map.entry(profile.to_string()).or_default().push(FeedClient {
+                    sender: late_for_callback as Arc<dyn FanoutSender>,
+                    audience: FeedAudience::ReadOnlyDock,
+                    private_auth: None,
+                });
+            } else {
+                panic!("snapshot guard must be released before before_send callback");
+            }
+        })
+        .await;
+        let _ = overlay_rx.recv().await;
+
+        let log = String::from_utf8_lossy(&buf.lock().unwrap());
+        let mut public_matches = 0usize;
+        let mut dock_matches = 0usize;
+        for line in fanout_delivery_lines(&log) {
+            let mut fields = HashMap::new();
+            let mut i = 0usize;
+            let bytes = line.as_bytes();
+            while i < bytes.len() {
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+                let key_start = i;
+                while i < bytes.len() && bytes[i] != b'=' {
+                    i += 1;
+                }
+                let key = &line[key_start..i];
+                i += 1;
+                let value = if i < bytes.len() && bytes[i] == b'"' {
+                    i += 1;
+                    let val_start = i;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        i += 1;
+                    }
+                    let v = line[val_start..i].to_string();
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    v
+                } else {
+                    let val_start = i;
+                    while i < bytes.len() && bytes[i] != b' ' {
+                        i += 1;
+                    }
+                    line[val_start..i].to_string()
+                };
+                fields.insert(key.to_string(), value);
+            }
+            if fields.get("audience").map(String::as_str) == Some("public-overlay") {
+                assert_eq!(fields.get("delivered").map(String::as_str), Some("1"));
+                public_matches += 1;
+            }
+            if fields.get("audience").map(String::as_str) == Some("readonly-dock") {
+                assert_eq!(fields.get("delivered").map(String::as_str), Some("0"));
+                dock_matches += 1;
+            }
+        }
+        assert_eq!(public_matches, 1);
+        assert_eq!(dock_matches, 1);
+        assert_eq!(late.received_count(), 0);
+    }
+}
