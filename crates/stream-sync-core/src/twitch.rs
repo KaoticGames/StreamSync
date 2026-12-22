@@ -1,11 +1,11 @@
 //! Twitch OAuth, Helix, IRC chat, EventSub (port of overlay-server/server.js Twitch stack).
 
-use crate::app_state::AppState;
 use crate::alert_delivery_telemetry::{
     log_eventsub_accepted, log_eventsub_accepted_common,
     log_eventsub_accepted_common_with_empty_fanout, log_eventsub_accepted_with_empty_fanout,
     stamp_dock_correlation, stamp_event_alert, twitch_sub_tier_class, AlertSource,
 };
+use crate::app_state::AppState;
 use crate::broadcast::{make_dock_event, FeedHub};
 use crate::config_types::{
     DelegatedSessionFile, TwitchActiveMode, TwitchActiveModeFile, TwitchTokenFile,
@@ -4121,10 +4121,7 @@ pub async fn eventsub_notification_integration_hook(
 }
 
 enum EventsubAcceptanceMeta<'a> {
-    Subscription {
-        tier_class: &'a str,
-        is_gift: bool,
-    },
+    Subscription { tier_class: &'a str, is_gift: bool },
     Common,
 }
 
@@ -4137,40 +4134,38 @@ async fn broadcast_stamped_eventsub_alert_pair(
     acceptance: EventsubAcceptanceMeta<'_>,
 ) {
     let delivery_id = stamp_event_alert(&mut alert, AlertSource::LiveTwitchEventsub);
-    feed.broadcast_all_observed(&alert, |n| {
-        match acceptance {
-            EventsubAcceptanceMeta::Subscription {
-                tier_class,
-                is_gift,
-            } => {
-                if n > 0 {
-                    log_eventsub_accepted(
-                        &delivery_id,
-                        sub_type,
-                        overlay_event_type,
-                        tier_class,
-                        is_gift,
-                    );
-                } else {
-                    log_eventsub_accepted_with_empty_fanout(
-                        &delivery_id,
-                        sub_type,
-                        overlay_event_type,
-                        tier_class,
-                        is_gift,
-                    );
-                }
+    feed.broadcast_all_observed(&alert, |n| match acceptance {
+        EventsubAcceptanceMeta::Subscription {
+            tier_class,
+            is_gift,
+        } => {
+            if n > 0 {
+                log_eventsub_accepted(
+                    &delivery_id,
+                    sub_type,
+                    overlay_event_type,
+                    tier_class,
+                    is_gift,
+                );
+            } else {
+                log_eventsub_accepted_with_empty_fanout(
+                    &delivery_id,
+                    sub_type,
+                    overlay_event_type,
+                    tier_class,
+                    is_gift,
+                );
             }
-            EventsubAcceptanceMeta::Common => {
-                if n > 0 {
-                    log_eventsub_accepted_common(&delivery_id, sub_type, overlay_event_type);
-                } else {
-                    log_eventsub_accepted_common_with_empty_fanout(
-                        &delivery_id,
-                        sub_type,
-                        overlay_event_type,
-                    );
-                }
+        }
+        EventsubAcceptanceMeta::Common => {
+            if n > 0 {
+                log_eventsub_accepted_common(&delivery_id, sub_type, overlay_event_type);
+            } else {
+                log_eventsub_accepted_common_with_empty_fanout(
+                    &delivery_id,
+                    sub_type,
+                    overlay_event_type,
+                );
             }
         }
     })
@@ -4196,12 +4191,7 @@ async fn handle_eventsub_notification(
                 "eventType": "follow",
                 "data": { "variables": normalize_event_variables(&json!({ "name": user })) },
             });
-            let dock = make_dock_event(
-                "follow",
-                &format!("{user} followed"),
-                Some("Follow"),
-                None,
-            );
+            let dock = make_dock_event("follow", &format!("{user} followed"), Some("Follow"), None);
             broadcast_stamped_eventsub_alert_pair(
                 feed,
                 sub_type,

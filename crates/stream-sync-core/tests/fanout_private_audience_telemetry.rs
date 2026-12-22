@@ -162,11 +162,7 @@ fn count_telemetry_lines_matching(log: &str, required: &[(&str, &str)]) -> usize
         .count()
 }
 
-async fn spawn_server() -> (
-    u16,
-    Arc<AppState>,
-    tokio::task::JoinHandle<()>,
-) {
+async fn spawn_server() -> (u16, Arc<AppState>, tokio::task::JoinHandle<()>) {
     let _guard = TEST_SETUP_LOCK.lock().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -198,8 +194,7 @@ async fn connect_feed(
     port: u16,
     profile: &str,
     audience: Option<&str>,
-) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
-{
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
     let mut url = format!(
         "ws://127.0.0.1:{port}/ws/feed?profile={}",
         urlencoding::encode(profile)

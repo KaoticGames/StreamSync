@@ -61,12 +61,10 @@ async fn spawn_test_server_mode(
     let mut router = router;
     let serve_dispatch = server_dispatch.clone();
     if let Some(dispatch) = server_dispatch {
-        router = router.layer(middleware::from_fn(
-            move |req: Request, next: Next| {
-                let dispatch = dispatch.clone();
-                async move { next.run(req).with_subscriber(dispatch).await }
-            },
-        ));
+        router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+            let dispatch = dispatch.clone();
+            async move { next.run(req).with_subscriber(dispatch).await }
+        }));
     }
     let handle = match serve_dispatch {
         Some(dispatch) => tokio::spawn(
@@ -531,9 +529,7 @@ fn begin_studio_log_capture() -> StudioLogCaptureGuard {
     }
 }
 
-fn parse_studio_telemetry_line_fields(
-    line: &str,
-) -> std::collections::HashMap<String, String> {
+fn parse_studio_telemetry_line_fields(line: &str) -> std::collections::HashMap<String, String> {
     let mut fields = std::collections::HashMap::new();
     let mut i = 0usize;
     let bytes = line.as_bytes();
@@ -658,7 +654,10 @@ async fn studio_live_test_alert_profile_scoped_with_source_and_fanout_mode() {
     let dock_ev = recv_json_of_type(&mut dock, 1000, "dock-event")
         .await
         .expect("dock still receives global dock-event");
-    assert_eq!(dock_ev.get("eventType").and_then(|v| v.as_str()), Some("sub"));
+    assert_eq!(
+        dock_ev.get("eventType").and_then(|v| v.as_str()),
+        Some("sub")
+    );
 
     let captured = String::from_utf8_lossy(&log_buf.lock().unwrap()).into_owned();
     assert_exactly_one_studio_telemetry_line(

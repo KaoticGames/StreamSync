@@ -127,11 +127,7 @@ fn parse_telemetry_line_fields(line: &str) -> HashMap<String, String> {
     fields
 }
 
-fn assert_exactly_one_telemetry_line(
-    log: &str,
-    required: &[(&str, &str)],
-    context: &str,
-) {
+fn assert_exactly_one_telemetry_line(log: &str, required: &[(&str, &str)], context: &str) {
     let matches: Vec<_> = log
         .lines()
         .filter(|line| {
@@ -161,10 +157,7 @@ fn count_telemetry_lines_matching(log: &str, required: &[(&str, &str)]) -> usize
         .count()
 }
 
-async fn spawn_server() -> (
-    u16,
-    tokio::task::JoinHandle<()>,
-) {
+async fn spawn_server() -> (u16, tokio::task::JoinHandle<()>) {
     let _guard = TEST_SETUP_LOCK.lock().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -177,10 +170,7 @@ async fn spawn_server() -> (
         userdata_root: Some(test_userdata_dir()),
         secret_store: None,
     };
-    let (router, _, _) = OverlayServer::new(config)
-        .build_app()
-        .await
-        .expect("build");
+    let (router, _, _) = OverlayServer::new(config).build_app().await.expect("build");
     let handle = tokio::spawn(
         async move {
             axum::serve(listener, router).await.ok();
@@ -194,8 +184,7 @@ async fn spawn_server() -> (
 async fn connect_feed_public(
     port: u16,
     profile: &str,
-) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
-{
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
     let url = format!(
         "ws://127.0.0.1:{port}/ws/feed?profile={}&audience=overlay",
         urlencoding::encode(profile)
@@ -329,10 +318,7 @@ async fn overlay_telemetry_dedupes_delivery_phase_per_connection() {
     let captured = logs(&log_buf);
     let accepted = count_telemetry_lines_matching(
         &captured,
-        &[
-            ("phase", "enqueued"),
-            ("delivery_id", DELIVERY_ID),
-        ],
+        &[("phase", "enqueued"), ("delivery_id", DELIVERY_ID)],
     );
     assert_eq!(
         accepted, 1,
@@ -358,9 +344,7 @@ async fn overlay_telemetry_rate_cap_enforced_per_connection() {
             "phase": "ws_received",
             "reason": null,
         });
-        ws.send(Message::Text(msg.to_string()))
-            .await
-            .expect("send");
+        ws.send(Message::Text(msg.to_string())).await.expect("send");
     }
     tokio::time::sleep(Duration::from_millis(400)).await;
 
@@ -368,10 +352,7 @@ async fn overlay_telemetry_rate_cap_enforced_per_connection() {
     let sample_id = "00000000-bbbb-4ccc-dddd-eeeeeeeeeeee";
     assert_exactly_one_telemetry_line(
         &captured,
-        &[
-            ("phase", "ws_received"),
-            ("delivery_id", sample_id),
-        ],
+        &[("phase", "ws_received"), ("delivery_id", sample_id)],
         "at least one accepted ws_received before rate-limit assertion",
     );
     assert!(
@@ -386,11 +367,8 @@ async fn overlay_telemetry_rate_cap_enforced_per_connection() {
     handle.abort();
 }
 
-const UNREACHABLE_REASONS: &[&str] = &[
-    "missing_delivery_id",
-    "ws_parse_error",
-    "font_load_timeout",
-];
+const UNREACHABLE_REASONS: &[&str] =
+    &["missing_delivery_id", "ws_parse_error", "font_load_timeout"];
 
 async fn send_reason_ack(port: u16, reason: &str) {
     let mut ws = connect_feed_public(port, "default").await;
@@ -412,10 +390,7 @@ async fn send_reason_ack(port: u16, reason: &str) {
 fn assert_no_accepted_render_failed(log: &str, delivery_id: &str) {
     let accepted = count_telemetry_lines_matching(
         log,
-        &[
-            ("phase", "render_failed"),
-            ("delivery_id", delivery_id),
-        ],
+        &[("phase", "render_failed"), ("delivery_id", delivery_id)],
     );
     assert_eq!(
         accepted, 0,
