@@ -1179,8 +1179,10 @@ async fn emit_alert(
         "eventType": event_type,
         "data": { "variables": variables },
     });
-    let _delivery_id =
-        crate::alert_delivery_telemetry::stamp_event_alert(&mut event, crate::alert_delivery_telemetry::AlertSource::LiveKick);
+    let _delivery_id = crate::alert_delivery_telemetry::stamp_event_alert(
+        &mut event,
+        crate::alert_delivery_telemetry::AlertSource::LiveKick,
+    );
     if let Some(snap) = snap {
         let Some(services) = state.twitch_services() else {
             return Err(anyhow!("Delegated authority unavailable"));

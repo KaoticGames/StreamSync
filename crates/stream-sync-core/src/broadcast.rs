@@ -4,10 +4,10 @@ use crate::alert_delivery_telemetry::{
     log_broadcast_all_fanout, log_single_profile_fanout, FanoutBucketCounts, FanoutBucketKey,
 };
 use crate::dock_capability::DockCredentialStore;
-use std::collections::HashMap;
 use axum::extract::ws::Message;
 use futures_util::{future::BoxFuture, SinkExt};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tokio::time::Duration;
@@ -294,14 +294,14 @@ impl FeedHub {
             let audience = recipient.audience;
             let sender = recipient.sender.clone();
             fanout_futures.push(async move {
-                let ok =
-                    FeedHub::send_text_with_timeout(sender.clone(), payload_for_sender).await;
+                let ok = FeedHub::send_text_with_timeout(sender.clone(), payload_for_sender).await;
                 (profile_id, audience, sender, ok)
             });
         }
         let mut failed = Vec::new();
         let mut buckets: HashMap<FanoutBucketKey, FanoutBucketCounts> = HashMap::new();
-        for (profile_id, audience, sender, ok) in futures_util::future::join_all(fanout_futures).await
+        for (profile_id, audience, sender, ok) in
+            futures_util::future::join_all(fanout_futures).await
         {
             let key = FanoutBucketKey {
                 profile_id: profile_id.clone(),
@@ -1296,14 +1296,7 @@ mod tests {
         let hub = FeedHub::new();
         let profile = "H&H2";
         let (dock_only, mut dock_rx) = MockSender::healthy();
-        register_mock_client(
-            &hub,
-            profile,
-            FeedAudience::ReadOnlyDock,
-            dock_only,
-            None,
-        )
-        .await;
+        register_mock_client(&hub, profile, FeedAudience::ReadOnlyDock, dock_only, None).await;
 
         let event = serde_json::json!({
             "type": "event-alert",
@@ -1337,11 +1330,11 @@ mod tests {
 #[cfg(test)]
 mod snapshot_observed_tests {
     use super::*;
+    use futures_util::future::BoxFuture;
     use std::collections::HashMap;
     use std::future::pending;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use futures_util::future::BoxFuture;
     use tokio::sync::mpsc;
     use tracing::instrument::WithSubscriber;
 
@@ -1366,7 +1359,10 @@ mod snapshot_observed_tests {
     }
 
     impl MockSender {
-        fn healthy(index: usize, log: Arc<Mutex<Vec<ObservedEvent>>>) -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
+        fn healthy(
+            index: usize,
+            log: Arc<Mutex<Vec<ObservedEvent>>>,
+        ) -> (Arc<Self>, mpsc::UnboundedReceiver<String>) {
             let (tx, rx) = mpsc::unbounded_channel();
             (
                 Arc::new(Self {
@@ -1405,9 +1401,9 @@ mod snapshot_observed_tests {
                     let delivered = delivered.clone();
                     Box::pin(async move { delivered.send(payload).map_err(|_| ()) })
                 }
-                MockBehavior::HangNeverComplete => Box::pin(async move {
-                    pending::<Result<(), ()>>().await
-                }),
+                MockBehavior::HangNeverComplete => {
+                    Box::pin(async move { pending::<Result<(), ()>>().await })
+                }
             }
         }
 
@@ -1549,7 +1545,10 @@ mod snapshot_observed_tests {
         let log = ordered.lock().unwrap();
         assert_eq!(log.first().copied(), Some(ObservedEvent::BeforeSend(2)));
         assert!(
-            log.iter().filter(|e| matches!(e, ObservedEvent::BeforeSend(_))).count() == 1,
+            log.iter()
+                .filter(|e| matches!(e, ObservedEvent::BeforeSend(_)))
+                .count()
+                == 1,
             "before_send must run exactly once; log: {log:?}"
         );
         let first_send_idx = log
@@ -1593,11 +1592,13 @@ mod snapshot_observed_tests {
         hub.broadcast_all_observed(&event, move |recipient_count| {
             assert_eq!(recipient_count, 1);
             if let Ok(mut map) = hub_for_callback.inner.try_write() {
-                map.entry(profile.to_string()).or_default().push(FeedClient {
-                    sender: late_for_callback as Arc<dyn FanoutSender>,
-                    audience: FeedAudience::ReadOnlyDock,
-                    private_auth: None,
-                });
+                map.entry(profile.to_string())
+                    .or_default()
+                    .push(FeedClient {
+                        sender: late_for_callback as Arc<dyn FanoutSender>,
+                        audience: FeedAudience::ReadOnlyDock,
+                        private_auth: None,
+                    });
             } else {
                 panic!("snapshot guard must be released before before_send callback");
             }

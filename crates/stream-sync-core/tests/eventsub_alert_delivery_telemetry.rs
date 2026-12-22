@@ -166,11 +166,7 @@ fn assert_log_contains_delivery_telemetry(log: &str, delivery_id: &str) {
     );
 }
 
-async fn spawn_server() -> (
-    u16,
-    Arc<AppState>,
-    tokio::task::JoinHandle<()>,
-) {
+async fn spawn_server() -> (u16, Arc<AppState>, tokio::task::JoinHandle<()>) {
     let _guard = TEST_SETUP_LOCK.lock().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -201,8 +197,7 @@ async fn spawn_server() -> (
 async fn connect_feed(
     port: u16,
     profile: &str,
-) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
-{
+) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
     let url = format!(
         "ws://127.0.0.1:{port}/ws/feed?profile={}",
         urlencoding::encode(profile)
@@ -270,7 +265,10 @@ fn assert_delivery_id_field(v: &Value, key: &str) {
 }
 
 fn assert_subscribe_stamping(alert: &Value, dock: &Value, log_buf: &Arc<Mutex<Vec<u8>>>) {
-    assert_eq!(alert.get("type").and_then(|v| v.as_str()), Some("event-alert"));
+    assert_eq!(
+        alert.get("type").and_then(|v| v.as_str()),
+        Some("event-alert")
+    );
     assert_eq!(alert.get("eventType").and_then(|v| v.as_str()), Some("sub"));
     assert_delivery_id_field(alert, "deliveryId");
     assert_eq!(
@@ -281,7 +279,10 @@ fn assert_subscribe_stamping(alert: &Value, dock: &Value, log_buf: &Arc<Mutex<Ve
     assert!(vars.get("name").is_some());
     assert_eq!(vars.get("amount").and_then(|v| v.as_str()), Some("1000"));
 
-    assert_eq!(dock.get("type").and_then(|v| v.as_str()), Some("dock-event"));
+    assert_eq!(
+        dock.get("type").and_then(|v| v.as_str()),
+        Some("dock-event")
+    );
     assert_eq!(dock.get("eventType").and_then(|v| v.as_str()), Some("sub"));
     assert_delivery_id_field(dock, "alertDeliveryId");
     assert_eq!(
@@ -351,15 +352,24 @@ fn assert_live_eventsub_stamping(
         acceptance_extra,
         pii_probes,
     } = case;
-    assert_eq!(alert.get("type").and_then(|v| v.as_str()), Some("event-alert"));
-    assert_eq!(alert.get("eventType").and_then(|v| v.as_str()), Some(event_type));
+    assert_eq!(
+        alert.get("type").and_then(|v| v.as_str()),
+        Some("event-alert")
+    );
+    assert_eq!(
+        alert.get("eventType").and_then(|v| v.as_str()),
+        Some(event_type)
+    );
     assert_delivery_id_field(alert, "deliveryId");
     assert_eq!(
         alert.get("source").and_then(|v| v.as_str()),
         Some("live-twitch-eventsub")
     );
 
-    assert_eq!(dock.get("type").and_then(|v| v.as_str()), Some("dock-event"));
+    assert_eq!(
+        dock.get("type").and_then(|v| v.as_str()),
+        Some("dock-event")
+    );
     assert_eq!(
         dock.get("eventType").and_then(|v| v.as_str()),
         Some(dock_event_type)
@@ -384,15 +394,9 @@ fn assert_live_eventsub_stamping(
         ("source", "live-twitch-eventsub"),
     ];
     acceptance_required.extend(acceptance_extra.iter().copied());
-    let acceptance_refs: Vec<(&str, &str)> = acceptance_required
-        .iter()
-        .map(|(k, v)| (*k, *v))
-        .collect();
-    assert_exactly_one_telemetry_line(
-        &captured,
-        &acceptance_refs,
-        "EventSub acceptance log",
-    );
+    let acceptance_refs: Vec<(&str, &str)> =
+        acceptance_required.iter().map(|(k, v)| (*k, *v)).collect();
+    assert_exactly_one_telemetry_line(&captured, &acceptance_refs, "EventSub acceptance log");
 
     let fanout_line = assert_exactly_one_telemetry_line(
         &captured,
@@ -442,9 +446,14 @@ async fn run_eventsub_server_case(
 }
 
 async fn run_subscribe_case(event: Value, log_buf: Arc<Mutex<Vec<u8>>>) {
-    run_eventsub_server_case("channel.subscribe", event, log_buf, |alert, dock, log_buf| {
-        assert_subscribe_stamping(alert, dock, log_buf);
-    })
+    run_eventsub_server_case(
+        "channel.subscribe",
+        event,
+        log_buf,
+        |alert, dock, log_buf| {
+            assert_subscribe_stamping(alert, dock, log_buf);
+        },
+    )
     .await;
 }
 
@@ -551,11 +560,16 @@ async fn twitch_cheer_stamps_delivery_and_correlates_dock() {
     let _capture = capture;
     let event = json!({ "user_name": PII_PROBE_USER, "bits": 500 });
     run_eventsub_server_case("channel.cheer", event, log_buf, |alert, dock, log_buf| {
-        assert_eq!(alert.get("eventType").and_then(|v| v.as_str()), Some("cheer"));
+        assert_eq!(
+            alert.get("eventType").and_then(|v| v.as_str()),
+            Some("cheer")
+        );
         assert_eq!(dock.get("eventType").and_then(|v| v.as_str()), Some("bits"));
         assert_eq!(dock.get("label").and_then(|v| v.as_str()), Some("Bits"));
         assert_eq!(
-            alert["data"]["variables"].get("amount").and_then(|v| v.as_u64()),
+            alert["data"]["variables"]
+                .get("amount")
+                .and_then(|v| v.as_u64()),
             Some(500)
         );
         assert_live_eventsub_stamping(
@@ -593,7 +607,10 @@ async fn twitch_resub_message_stamps_delivery_and_correlates_dock() {
             assert_eq!(dock.get("label").and_then(|v| v.as_str()), Some("Resub"));
             let vars = &alert["data"]["variables"];
             assert_eq!(vars.get("months").and_then(|v| v.as_u64()), Some(12));
-            assert_eq!(vars.get("input").and_then(|v| v.as_str()), Some(PII_PROBE_MSG));
+            assert_eq!(
+                vars.get("input").and_then(|v| v.as_str()),
+                Some(PII_PROBE_MSG)
+            );
             assert_live_eventsub_stamping(
                 alert,
                 dock,
@@ -627,7 +644,10 @@ async fn twitch_subscription_gift_stamps_delivery_and_correlates_dock() {
         event,
         log_buf,
         |alert, dock, log_buf| {
-            assert_eq!(alert.get("eventType").and_then(|v| v.as_str()), Some("gift"));
+            assert_eq!(
+                alert.get("eventType").and_then(|v| v.as_str()),
+                Some("gift")
+            );
             assert_eq!(dock.get("eventType").and_then(|v| v.as_str()), Some("gift"));
             assert_eq!(dock.get("label").and_then(|v| v.as_str()), Some("Gift"));
             let vars = &alert["data"]["variables"];
@@ -664,7 +684,9 @@ async fn twitch_raid_stamps_delivery_and_correlates_dock() {
     run_eventsub_server_case("channel.raid", event, log_buf, |alert, dock, log_buf| {
         assert_eq!(dock.get("label").and_then(|v| v.as_str()), Some("Raid"));
         assert_eq!(
-            alert["data"]["variables"].get("amount").and_then(|v| v.as_u64()),
+            alert["data"]["variables"]
+                .get("amount")
+                .and_then(|v| v.as_u64()),
             Some(42)
         );
         assert_live_eventsub_stamping(

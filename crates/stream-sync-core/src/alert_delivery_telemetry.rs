@@ -75,11 +75,7 @@ pub fn log_eventsub_accepted(
 }
 
 /// Acceptance line for EventSub alerts that are not subscription-tier metadata (follow, cheer, raid).
-pub fn log_eventsub_accepted_common(
-    delivery_id: &str,
-    sub_type: &str,
-    event_type: &str,
-) {
+pub fn log_eventsub_accepted_common(delivery_id: &str, sub_type: &str, event_type: &str) {
     info_delivery_line(format!(
         "phase=eventsub_accepted delivery_id={delivery_id} sub_type={sub_type} event_type={event_type} source={}",
         AlertSource::LiveTwitchEventsub.as_str()
@@ -256,12 +252,7 @@ impl OverlayTelemetryConnection {
             .retain(|_, ts| now.duration_since(*ts) < Self::DEDUPE_TTL);
     }
 
-    pub fn ingest(
-        &mut self,
-        parsed: &Value,
-        registry_profile: &str,
-        audience: FeedAudience,
-    ) {
+    pub fn ingest(&mut self, parsed: &Value, registry_profile: &str, audience: FeedAudience) {
         let Some(ack) = validate_overlay_telemetry_ack(parsed) else {
             tracing::warn!(target: LOG_TARGET, "log=alert_delivery phase=reject code=schema");
             return;
@@ -269,7 +260,10 @@ impl OverlayTelemetryConnection {
 
         let now = Instant::now();
         self.prune_dedupe(now);
-        if self.dedupe.contains_key(&(ack.delivery_id.clone(), ack.phase.clone())) {
+        if self
+            .dedupe
+            .contains_key(&(ack.delivery_id.clone(), ack.phase.clone()))
+        {
             return;
         }
 
