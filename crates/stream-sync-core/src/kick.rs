@@ -879,7 +879,7 @@ async fn consume_sse(
     if generation.is_some() {
         crate::delegated_refresh_observability::record_kick_sse_connect();
     }
-    let mut req = syndicate_connection::syndicate_http_client()
+    let mut req = syndicate_connection::syndicate_streaming_http_client()
         .get(url)
         .header("Accept", "text/event-stream");
     if let Some(token) = auth {
@@ -1173,12 +1173,16 @@ async fn emit_alert(
     variables: Value,
     snap: Option<crate::delegated_lifecycle::AuthorityLeaseSnapshot>,
 ) -> Result<()> {
-    let event = json!({
+    let mut event = json!({
         "type": "event-alert",
         "platform": "kick",
         "eventType": event_type,
         "data": { "variables": variables },
     });
+    let _delivery_id = crate::alert_delivery_telemetry::stamp_event_alert(
+        &mut event,
+        crate::alert_delivery_telemetry::AlertSource::LiveKick,
+    );
     if let Some(snap) = snap {
         let Some(services) = state.twitch_services() else {
             return Err(anyhow!("Delegated authority unavailable"));
@@ -1631,6 +1635,24 @@ mod tests {
         assert!(
             result.is_err(),
             "generation/lease clear mid-stream must reject further delivery: {result:?}"
+        );
+    }
+
+    #[test]
+    fn consume_sse_uses_dedicated_syndicate_streaming_http_client() {
+        let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/kick.rs"));
+        let body = src
+            .split("async fn consume_sse")
+            .nth(1)
+            .and_then(|rest| rest.split("\nasync fn ").next())
+            .expect("consume_sse source");
+        assert!(
+            body.contains("syndicate_streaming_http_client"),
+            "consume_sse must use the dedicated syndicate streaming HTTP client for Kick SSE"
+        );
+        assert!(
+            !body.contains("syndicate_http_client()"),
+            "consume_sse must not use syndicate_http_client (SYNDICATE_HTTP_TIMEOUT total deadline)"
         );
     }
 }

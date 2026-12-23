@@ -1,5 +1,10 @@
 //! Twitch OAuth, Helix, IRC chat, EventSub (port of overlay-server/server.js Twitch stack).
 
+use crate::alert_delivery_telemetry::{
+    log_eventsub_accepted, log_eventsub_accepted_common,
+    log_eventsub_accepted_common_with_empty_fanout, log_eventsub_accepted_with_empty_fanout,
+    stamp_dock_correlation, stamp_event_alert, twitch_sub_tier_class, AlertSource,
+};
 use crate::app_state::AppState;
 use crate::broadcast::{make_dock_event, FeedHub};
 use crate::config_types::{
@@ -2406,7 +2411,6 @@ async fn apply_exchange_session(
 
     crate::kick::sync_live_identity_for_generation(state.clone(), new_generation, Some(&services))
         .await;
-    crate::discord_voice::ensure_ingest_worker(state, services).await;
 
     Ok(())
 }
@@ -4105,6 +4109,71 @@ pub fn normalize_event_variables(vars: &Value) -> Value {
     })
 }
 
+/// Integration tests invoke the real EventSub notification handler (no behavior change).
+#[doc(hidden)]
+pub async fn eventsub_notification_integration_hook(
+    state: &AppState,
+    feed: &FeedHub,
+    sub_type: &str,
+    event: &Value,
+) {
+    handle_eventsub_notification(state, feed, sub_type, event).await;
+}
+
+enum EventsubAcceptanceMeta<'a> {
+    Subscription { tier_class: &'a str, is_gift: bool },
+    Common,
+}
+
+async fn broadcast_stamped_eventsub_alert_pair(
+    feed: &FeedHub,
+    sub_type: &str,
+    overlay_event_type: &str,
+    mut alert: Value,
+    mut dock: Value,
+    acceptance: EventsubAcceptanceMeta<'_>,
+) {
+    let delivery_id = stamp_event_alert(&mut alert, AlertSource::LiveTwitchEventsub);
+    feed.broadcast_all_observed(&alert, |n| match acceptance {
+        EventsubAcceptanceMeta::Subscription {
+            tier_class,
+            is_gift,
+        } => {
+            if n > 0 {
+                log_eventsub_accepted(
+                    &delivery_id,
+                    sub_type,
+                    overlay_event_type,
+                    tier_class,
+                    is_gift,
+                );
+            } else {
+                log_eventsub_accepted_with_empty_fanout(
+                    &delivery_id,
+                    sub_type,
+                    overlay_event_type,
+                    tier_class,
+                    is_gift,
+                );
+            }
+        }
+        EventsubAcceptanceMeta::Common => {
+            if n > 0 {
+                log_eventsub_accepted_common(&delivery_id, sub_type, overlay_event_type);
+            } else {
+                log_eventsub_accepted_common_with_empty_fanout(
+                    &delivery_id,
+                    sub_type,
+                    overlay_event_type,
+                );
+            }
+        }
+    })
+    .await;
+    stamp_dock_correlation(&mut dock, &delivery_id);
+    feed.broadcast_all(&dock).await;
+}
+
 async fn handle_eventsub_notification(
     state: &AppState,
     feed: &FeedHub,
@@ -4117,18 +4186,20 @@ async fn handle_eventsub_notification(
                 .get("user_name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            feed.broadcast_all(&json!({
+            let alert = json!({
                 "type": "event-alert",
                 "eventType": "follow",
                 "data": { "variables": normalize_event_variables(&json!({ "name": user })) },
-            }))
-            .await;
-            feed.broadcast_all(&make_dock_event(
+            });
+            let dock = make_dock_event("follow", &format!("{user} followed"), Some("Follow"), None);
+            broadcast_stamped_eventsub_alert_pair(
+                feed,
+                sub_type,
                 "follow",
-                &format!("{user} followed"),
-                Some("Follow"),
-                None,
-            ))
+                alert,
+                dock,
+                EventsubAcceptanceMeta::Common,
+            )
             .await;
         }
         "channel.subscribe" => {
@@ -4143,19 +4214,33 @@ async fn handle_eventsub_notification(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let tier = event.get("tier").cloned().unwrap_or(Value::Null);
-            feed
-                .broadcast_all(&json!({
-                    "type": "event-alert",
-                    "eventType": overlay_ty,
-                    "data": { "variables": normalize_event_variables(&json!({ "name": user, "amount": tier })) },
-                }))
-                .await;
-            feed.broadcast_all(&make_dock_event(
+            let is_gift = event
+                .get("is_gift")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let alert = json!({
+                "type": "event-alert",
+                "eventType": overlay_ty,
+                "data": { "variables": normalize_event_variables(&json!({ "name": user, "amount": tier })) },
+            });
+            let tier_class = twitch_sub_tier_class(&tier);
+            let dock = make_dock_event(
                 dock_ty,
                 &format_sub_dock_detail(user, &tier),
                 Some("Sub"),
                 None,
-            ))
+            );
+            broadcast_stamped_eventsub_alert_pair(
+                feed,
+                sub_type,
+                overlay_ty,
+                alert,
+                dock,
+                EventsubAcceptanceMeta::Subscription {
+                    tier_class,
+                    is_gift,
+                },
+            )
             .await;
         }
         "channel.cheer" => {
@@ -4164,19 +4249,25 @@ async fn handle_eventsub_notification(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let bits = event.get("bits").cloned().unwrap_or(Value::Null);
-            feed
-                .broadcast_all(&json!({
-                    "type": "event-alert",
-                    "eventType": "cheer",
-                    "data": { "variables": normalize_event_variables(&json!({ "name": user, "amount": bits })) },
-                }))
-                .await;
-            feed.broadcast_all(&make_dock_event(
+            let alert = json!({
+                "type": "event-alert",
+                "eventType": "cheer",
+                "data": { "variables": normalize_event_variables(&json!({ "name": user, "amount": bits })) },
+            });
+            let dock = make_dock_event(
                 "bits",
                 &format!("{user} cheered {bits}"),
                 Some("Bits"),
                 None,
-            ))
+            );
+            broadcast_stamped_eventsub_alert_pair(
+                feed,
+                sub_type,
+                "cheer",
+                alert,
+                dock,
+                EventsubAcceptanceMeta::Common,
+            )
             .await;
         }
         "channel.subscription.message" => {
@@ -4200,18 +4291,29 @@ async fn handle_eventsub_notification(
                 "input": msg,
                 "amount": tier,
             }));
-            feed.broadcast_all(&json!({
+            let alert = json!({
                 "type": "event-alert",
                 "eventType": "resub",
                 "data": { "variables": vars },
-            }))
-            .await;
-            feed.broadcast_all(&make_dock_event(
+            });
+            let tier_class = twitch_sub_tier_class(&tier);
+            let dock = make_dock_event(
                 "resub",
                 &format_resub_dock_detail(user, &months, &tier, msg),
                 Some("Resub"),
                 None,
-            ))
+            );
+            broadcast_stamped_eventsub_alert_pair(
+                feed,
+                sub_type,
+                "resub",
+                alert,
+                dock,
+                EventsubAcceptanceMeta::Subscription {
+                    tier_class,
+                    is_gift: false,
+                },
+            )
             .await;
         }
         "channel.subscription.gift" => {
@@ -4235,18 +4337,29 @@ async fn handle_eventsub_notification(
                 "amount": total,
                 "tier": tier,
             }));
-            feed.broadcast_all(&json!({
+            let alert = json!({
                 "type": "event-alert",
                 "eventType": overlay_ty,
                 "data": { "variables": vars },
-            }))
-            .await;
-            feed.broadcast_all(&make_dock_event(
+            });
+            let tier_class = twitch_sub_tier_class(&tier);
+            let dock = make_dock_event(
                 dock_ty,
                 &format_gift_dock_detail(gifter, &total, &tier, recipient),
                 Some("Gift"),
                 None,
-            ))
+            );
+            broadcast_stamped_eventsub_alert_pair(
+                feed,
+                sub_type,
+                overlay_ty,
+                alert,
+                dock,
+                EventsubAcceptanceMeta::Subscription {
+                    tier_class,
+                    is_gift: true,
+                },
+            )
             .await;
         }
         "channel.raid" => {
@@ -4255,14 +4368,12 @@ async fn handle_eventsub_notification(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let viewers = event.get("viewers").cloned().unwrap_or(Value::Null);
-            feed
-                .broadcast_all(&json!({
-                    "type": "event-alert",
-                    "eventType": "raid",
-                    "data": { "variables": normalize_event_variables(&json!({ "name": from, "amount": viewers })) },
-                }))
-                .await;
-            feed.broadcast_all(&make_dock_event(
+            let alert = json!({
+                "type": "event-alert",
+                "eventType": "raid",
+                "data": { "variables": normalize_event_variables(&json!({ "name": from, "amount": viewers })) },
+            });
+            let dock = make_dock_event(
                 "raid",
                 &format!(
                     "{from} raided{}",
@@ -4274,7 +4385,15 @@ async fn handle_eventsub_notification(
                 ),
                 Some("Raid"),
                 None,
-            ))
+            );
+            broadcast_stamped_eventsub_alert_pair(
+                feed,
+                sub_type,
+                "raid",
+                alert,
+                dock,
+                EventsubAcceptanceMeta::Common,
+            )
             .await;
         }
         "channel.channel_points_custom_reward_redemption.add" => {
@@ -4699,10 +4818,6 @@ pub async fn maybe_autostart(state: Arc<AppState>, services: Arc<TwitchServices>
             .as_ref()
             .map(|d| d.connection_key.clone())
     };
-    if delegated_key.is_some() {
-        crate::discord_voice::ensure_ingest_worker(state.clone(), services.clone()).await;
-    }
-
     // Prefer refreshing a saved takeover key so tokens stay valid even if inactive.
     if let Some(key) = delegated_key {
         match syndicate_connection::refresh(&key).await {

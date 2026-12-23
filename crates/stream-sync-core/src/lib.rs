@@ -8,6 +8,7 @@ compile_error!(
     "the `lifecycle-test-support` feature is only available in debug builds (not release/optimized)"
 );
 
+mod alert_delivery_telemetry;
 mod app_state;
 mod broadcast;
 mod config_types;
@@ -16,11 +17,16 @@ mod delegated_lifecycle;
 mod delegated_refresh_observability;
 mod delegated_secrets;
 mod diagnostics;
+// Retain the hardened recording implementation for the future recording build,
+// while the revenue candidate intentionally omits its routes and workers.
+#[allow(dead_code)]
 mod discord_voice;
 mod discord_voice_v2;
 mod dock_capability;
 mod export;
+#[allow(dead_code)]
 mod in_sync;
+#[allow(dead_code)]
 mod in_sync_supervisor;
 mod kick;
 mod oauth_pending;
@@ -34,6 +40,7 @@ mod syndicate_connection;
 mod test_alert;
 mod twitch;
 pub mod voice_delivery;
+mod windows_process;
 
 pub use delegated_lifecycle::{
     redact_connection_key, AuthorityLeaseSnapshot, TeardownPhase, MAX_DELEGATED_REVOCATION_DELAY,
@@ -103,6 +110,7 @@ pub mod test_support {
     pub use crate::delegated_secrets::authority_gates::{
         install as install_delegated_authority_gate, DelegatedAuthorityBoundary,
     };
+    pub use crate::twitch::eventsub_notification_integration_hook as handle_eventsub_notification;
     pub use crate::twitch::identity_commit::{
         rollback_superseded_apply, DurableApplySnapshot, LiveApplySnapshot,
     };
@@ -250,8 +258,6 @@ impl OverlayServer {
         let (router, state, twitch) = self.build_app().await?;
         twitch::maybe_autostart(state.clone(), twitch.clone()).await;
         kick::maybe_autostart(state.clone()).await;
-        discord_voice::maybe_autostart(state.clone(), twitch).await;
-        in_sync_supervisor::ensure_in_sync_supervisor(state.clone());
         let studio = state.overlay_server_dir.join("events-studio.html");
         info!(
             "stream-sync-core listening on http://localhost:{port} (readonly={}, twitch_redirect={}, repo_root={}, overlay_server={}, events_studio_exists={})",

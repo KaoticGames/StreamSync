@@ -719,10 +719,7 @@ impl UserPacketAccumulator {
         if let Some(snap) = self.emitted_by_extended.get(&extended) {
             return packets_equivalent_snapshot(snap, pkt);
         }
-        if extended < 0 {
-            return false;
-        }
-        true
+        extended >= 0
     }
 
     fn evict_retained_before(&mut self, min_extended: i64) {
